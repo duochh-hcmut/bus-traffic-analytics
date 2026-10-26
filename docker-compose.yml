@@ -1,0 +1,227 @@
+# version: '3.8'
+services:
+  # ── Kafka (KRaft mode; no Zookeeper) ────────────
+  kafka:
+    image: redpandadata/redpanda:v24.1.8
+    container_name: kafka
+    restart: always
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp
+      - "1"
+      - --memory
+      - 1G
+      - --reserve-memory
+      - 0M
+      - --node-id
+      - "0"
+      - --check=false
+      - --kafka-addr
+      - PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr
+      - PLAINTEXT://kafka:9092
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka_data:/var/lib/redpanda/data
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    restart: on-failure
+    depends_on: [kafka]
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:9092
+    ports:
+      - "8081:8080"
+
+  # ── HDFS Namenode ──────────────────────────────
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    platform: linux/amd64
+    restart: always
+    ports:
+      - "9870:9870" # Namenode Web UI
+      - "9000:9000" # HDFS RPC
+    environment:
+      - CLUSTER_NAME=taxi-cluster
+    env_file:
+      - ./hadoop.env
+    volumes:
+      - namenode_data:/hadoop/dfs/name
+
+  # ── HDFS Datanode ──────────────────────────────
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    platform: linux/amd64
+    restart: always
+    depends_on: [namenode]
+    environment:
+      - SERVICE_PRECONDITION=namenode:9870
+    env_file:
+      - ./hadoop.env
+    volumes:
+      - datanode_data:/hadoop/dfs/data
+
+  # ── Hive Metastore (PostgreSQL backend) ────────
+  hive-metastore-db:
+    image: postgres:13
+    container_name: hive-metastore-db
+    environment:
+      - POSTGRES_DB=metastore
+      - POSTGRES_USER=hive
+      - POSTGRES_PASSWORD=hive
+
+  # One-time init: create Hive schema in Postgres (idempotent: exit 0 on re-run)
+  hive-metastore-init:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    platform: linux/amd64
+    depends_on: [hive-metastore-db]
+    entrypoint: ["/bin/bash", "-c"]
+    command: ["/opt/hive/bin/schematool -dbType postgres -initSchema || true"]
+    volumes:
+      - ./conf/hive-site-init.xml:/opt/hive/conf/hive-site.xml
+    restart: "no"
+
+  hive-metastore:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    container_name: hive-metastore
+    platform: linux/amd64
+    command: ["/opt/hive/bin/hive", "--service", "metastore"]
+    depends_on: [hive-metastore-init, namenode]
+    ports:
+      - "9083:9083" # Thrift Metastore port
+    env_file:
+      - ./hadoop.env
+
+  # ── HiveServer2 (optional: JDBC access) ────────
+  hiveserver:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    container_name: hiveserver
+    platform: linux/amd64
+    depends_on: [namenode, hive-metastore]
+    environment:
+      # Wait for HDFS + Metastore before starting HS2 (avoids "namenode:9000 connection refused").
+      - SERVICE_PRECONDITION=namenode:9870 namenode:9000 hive-metastore:9083
+    command: ["/opt/hive/bin/hive", "--service", "hiveserver2"]
+    ports:
+      - "10000:10000" # HiveServer2 JDBC
+      - "10002:10002" # Hive Web UI
+    env_file:
+      - ./hadoop.env
+
+  # ── Spark Master ───────────────────────────────
+  spark-master:
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    image: ride-sharing-traffic-analytics/spark:4.0.2
+    container_name: spark-master
+    restart: on-failure
+    environment:
+      # So `import pipeline` works for jobs under apps/batch, apps/quality, …
+      - PYTHONPATH=/opt/spark/apps
+    command:
+      [
+        "/opt/spark/bin/spark-class",
+        "org.apache.spark.deploy.master.Master",
+        "--host",
+        "spark-master",
+        "--port",
+        "7077",
+        "--webui-port",
+        "8080",
+      ]
+    ports:
+      - "8080:8080" # Spark Master Web UI
+      - "7077:7077" # Spark RPC port
+    volumes:
+      - ./apps:/opt/spark/apps
+      - ./conf/hive-site.xml:/opt/spark/conf/hive-site.xml
+      - ./conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
+
+  # ── Spark Worker ───────────────────────────────
+  spark-worker:
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    image: ride-sharing-traffic-analytics/spark:4.0.2
+    container_name: spark-worker
+    restart: on-failure
+    command:
+      [
+        "/opt/spark/bin/spark-class",
+        "org.apache.spark.deploy.worker.Worker",
+        "spark://spark-master:7077",
+      ]
+    environment:
+      - SPARK_WORKER_MEMORY=8G
+      - SPARK_WORKER_CORES=12
+      - PYTHONPATH=/opt/spark/apps
+    volumes:
+      - ./apps:/opt/spark/apps
+      - ./conf/hive-site.xml:/opt/spark/conf/hive-site.xml
+      - ./conf/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
+    depends_on: [spark-master]
+
+  # ── Web Demo (Streamlit) ─────────────────────────
+  web-demo:
+    build:
+      context: .
+      dockerfile: apps/web_demo/Dockerfile
+    container_name: web-demo
+    restart: on-failure
+    depends_on: [namenode, hive-metastore, hiveserver]
+    environment:
+      - PYTHONPATH=/opt/spark
+      - HIVE_DATABASE=taxi_db
+      - HIVE_JDBC_URL=jdbc:hive2://hiveserver:10000/default
+      - HIVE_JDBC_USER=root
+      - HIVE_QUERY_MAX_ROWS=2000
+      # Streamlit Spark (local[*]): joins + sorts on large streaming tables need headroom.
+      - WEB_DEMO_SPARK_DRIVER_MEMORY=3g
+      - WEB_DEMO_SPARK_SHUFFLE_PARTITIONS=32
+      # Restrict “recent” streaming UI queries to last N days (see ui_common.streaming_event_lookback_us).
+      - WEB_DEMO_STREAM_LOOKBACK_DAYS=14
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./apps:/opt/spark/apps
+      - ./conf/hive-site.xml:/opt/spark/conf/hive-site.xml
+
+  simulator:
+    build:
+      context: .
+      dockerfile: apps/simulator/Dockerfile
+    container_name: simulator
+    restart: "no"
+    depends_on: [kafka]
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - BR4_TOPIC=taxi.br4.trips_completed
+      - BR5_TOPIC=taxi.br5.requests
+      - BR6_TOPIC=taxi.br6.fleet_status
+      - RAW_PARQUET_PATH=/data/streaming-data/yellow_tripdata_2025-12.parquet
+      # Demo defaults: emit steadily and stop quickly.
+      # - MODE=rate ignores real time gaps (no long sleeps)
+      # - WINDOW_MINUTES/MAX_TRIPS keeps dataset small for quick startup & short demo
+      - MODE=rate
+      - MAX_RATE=1500
+      - WINDOW_MINUTES=15
+      - MAX_TRIPS=50000
+      - SKIP_SORT=1
+      - SPEEDUP=120
+      - MAX_SLEEP_SECONDS=2
+    volumes:
+      - ./data/raw:/data/raw:ro
+      - ./data/streaming-data:/data/streaming-data:ro
+
+volumes:
+  namenode_data:
+  datanode_data:
+  kafka_data:
