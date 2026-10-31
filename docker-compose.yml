@@ -120,7 +120,7 @@ services:
     build:
       context: .
       dockerfile: docker/spark/Dockerfile
-    image: ride-sharing-traffic-analytics/spark:4.0.2
+    image: bus-traffic-analytics/spark:4.0.2
     container_name: spark-master
     restart: on-failure
     environment:
@@ -150,7 +150,7 @@ services:
     build:
       context: .
       dockerfile: docker/spark/Dockerfile
-    image: ride-sharing-traffic-analytics/spark:4.0.2
+    image: bus-traffic-analytics/spark:4.0.2
     container_name: spark-worker
     restart: on-failure
     command:

@@ -219,3 +219,5 @@ data/raw/*.csv
 data/raw/*.parquet
 data/streaming-data/*.csv
 data/streaming-data/*.parquet
+data/archive/
+prompt.txt
