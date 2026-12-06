@@ -1,15 +1,5 @@
 """
-Week 3 - BR1 validation helper (Member B)
-Smoke test for DEMAND_HEATMAP output data.
-
-Checks:
-  - Required columns exist
-  - Partition key period_date present
-  - No nulls in critical columns
-  - No duplicate keys (zone_id, period_date, hour_slot)
-  - hour_slot in [0, 23]
-  - trip_count > 0
-  - demand_density is finite and within [0, 1] (current skeleton formula)
+Smoke test for BR1 bus demand heatmap output (`bus_db.demand_heatmap`).
 
 Run:
     docker exec spark-master /opt/spark/bin/spark-submit \
@@ -17,7 +7,7 @@ Run:
         /opt/spark/apps/quality/br1_demand_heatmap_smoke_test.py
 """
 
-# pylint: disable=import-error
+from __future__ import annotations
 
 import sys
 from pathlib import Path
@@ -31,17 +21,18 @@ from pyspark.sql import functions as F
 
 from pipeline.pipeline_utils import PipelineMetrics, get_spark, log_step
 
-OUTPUT_PATH = "hdfs://namenode:9000/taxi/batch/demand_heatmap"
-OUTPUT_TABLE = "taxi_db.demand_heatmap"
+OUTPUT_PATH = "hdfs://namenode:9000/bus/batch/demand_heatmap"
+OUTPUT_TABLE = "bus_db.demand_heatmap"
 
 REQUIRED_COLS = [
     "heatmap_id",
-    "zone_id",
-    "period_date",
+    "route_id",
+    "route_no",
     "hour_slot",
-    "trip_count",
+    "ping_count",
+    "unique_buses",
     "demand_density",
-    "borough",
+    "period_date",
 ]
 
 
@@ -65,40 +56,34 @@ def count_nulls(df: DataFrame, cols: list[str]) -> dict[str, int]:
 
 
 def main() -> None:
-    spark = get_spark("W3_B_BR1_DemandHeatmap_SmokeTest")
+    spark = get_spark("W3_B_BR1_BusDemandHeatmap_SmokeTest")
     metrics = PipelineMetrics(table_name="demand_heatmap_smoke_test")
 
     log_step(f"Reading BR1 Hive table: {OUTPUT_TABLE}")
     df = spark.table(OUTPUT_TABLE)
     metrics.record_count("rows_total", df)
 
-    log_step("Validating required columns")
     require_columns(df, REQUIRED_COLS)
 
-    log_step("Checking nulls in critical columns")
-    critical = ["zone_id", "period_date", "hour_slot", "trip_count", "demand_density"]
+    critical = ["route_id", "route_no", "period_date", "hour_slot", "ping_count", "demand_density"]
     null_counts = count_nulls(df, critical)
     for k, v in null_counts.items():
         metrics.record(f"nulls_{k}", v)
 
-    log_step("Checking duplicate keys (zone_id, period_date, hour_slot)")
     dup_cnt = (
-        df.groupBy("zone_id", "period_date", "hour_slot")
+        df.groupBy("route_id", "route_no", "period_date", "hour_slot")
         .count()
         .filter(F.col("count") > 1)
         .count()
     )
     metrics.record("duplicate_key_groups", dup_cnt)
 
-    log_step("Checking hour_slot range [0, 23]")
     bad_hour = df.filter((F.col("hour_slot") < 0) | (F.col("hour_slot") > 23)).count()
     metrics.record("bad_hour_slot_rows", bad_hour)
 
-    log_step("Checking trip_count > 0")
-    bad_trip_count = df.filter(F.col("trip_count") <= 0).count()
-    metrics.record("bad_trip_count_rows", bad_trip_count)
+    bad_pings = df.filter(F.col("ping_count") <= 0).count()
+    metrics.record("bad_ping_count_rows", bad_pings)
 
-    log_step("Checking demand_density in [0, 1] and not null/NaN")
     bad_density = df.filter(
         F.col("demand_density").isNull()
         | F.isnan("demand_density")
@@ -107,19 +92,15 @@ def main() -> None:
     ).count()
     metrics.record("bad_demand_density_rows", bad_density)
 
-    log_step("Printing metrics summary")
     metrics.print_summary()
 
-    # Fail-fast signal in stdout (useful for CI-like checks)
-    hard_fail = (
+    if (
         sum(null_counts.values()) > 0
         or dup_cnt > 0
         or bad_hour > 0
-        or bad_trip_count > 0
+        or bad_pings > 0
         or bad_density > 0
-    )
-
-    if hard_fail:
+    ):
         raise RuntimeError("BR1 smoke test failed. See metrics above.")
 
     print("[br1_demand_heatmap_smoke_test] PASS")
@@ -128,4 +109,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

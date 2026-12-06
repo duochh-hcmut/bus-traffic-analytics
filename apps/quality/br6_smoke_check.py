@@ -1,9 +1,9 @@
 """
-Smoke check for BR6 fleet utilization streaming output (`taxi_db.fleet_status`).
+Smoke check for BR6 fleet utilization streaming output (`bus_db.fleet_status`).
 
 Run:
-    docker exec spark-master /opt/spark/bin/spark-submit \\
-        --master spark://spark-master:7077 \\
+    docker exec spark-master /opt/spark/bin/spark-submit \
+        --master spark://spark-master:7077 \
         /opt/spark/apps/quality/br6_smoke_check.py
 """
 
@@ -21,7 +21,7 @@ from pyspark.sql import functions as F
 
 from pipeline.pipeline_utils import PipelineMetrics, get_spark, log_step
 
-DB = "taxi_db"
+DB = "bus_db"
 BR6_TABLE = f"{DB}.fleet_status"
 
 
@@ -44,12 +44,13 @@ def check_br6(spark) -> None:
 
     required = [
         "fleet_id",
-        "zone_id",
+        "route_id",
+        "route_no",
         "window_start",
         "window_end",
         "active_count",
         "idle_count",
-        "total_trips",
+        "total_buses",
         "active_pct",
         "idle_pct",
     ]
@@ -63,18 +64,18 @@ def check_br6(spark) -> None:
     metrics.record("bad_window_rows", bad_window)
 
     bad_total = df.filter(
-        F.col("total_trips") != (F.col("active_count") + F.col("idle_count"))
+        F.col("total_buses") != (F.col("active_count") + F.col("idle_count"))
     ).count()
-    metrics.record("bad_total_trips_rows", bad_total)
+    metrics.record("bad_total_buses_rows", bad_total)
 
     neg = df.filter(
         (F.col("active_count") < 0)
         | (F.col("idle_count") < 0)
-        | (F.col("total_trips") < 0)
+        | (F.col("total_buses") < 0)
     ).count()
     metrics.record("negative_count_rows", neg)
 
-    bad_pct = df.filter(F.col("total_trips") > 0).filter(
+    bad_pct = df.filter(F.col("total_buses") > 0).filter(
         (F.col("active_pct") < 0)
         | (F.col("active_pct") > 1)
         | (F.col("idle_pct") < 0)
@@ -86,13 +87,13 @@ def check_br6(spark) -> None:
 
     metrics.print_summary()
     _assert(bad_window == 0, "[BR6] Found window_end <= window_start.")
-    _assert(bad_total == 0, "[BR6] total_trips != active_count + idle_count.")
+    _assert(bad_total == 0, "[BR6] total_buses != active_count + idle_count.")
     _assert(neg == 0, "[BR6] Negative counts found.")
-    _assert(bad_pct_n == 0, "[BR6] active_pct/idle_pct inconsistent with total_trips > 0.")
+    _assert(bad_pct_n == 0, "[BR6] active_pct/idle_pct inconsistent with total_buses > 0.")
 
 
 def main() -> None:
-    spark = get_spark("Smoke_BR6_FleetStatus")
+    spark = get_spark("Smoke_Bus_BR6_FleetStatus")
     check_br6(spark)
     print("[br6_smoke_check] PASS")
     spark.stop()

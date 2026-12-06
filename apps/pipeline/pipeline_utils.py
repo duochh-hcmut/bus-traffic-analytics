@@ -122,7 +122,7 @@ def write_hive_table(df: DataFrame, db: str, table: str,
 # ── Metric collection ─────────────────────────────────────────────────────────
 
 class PipelineMetrics:
-    """Lightweight metric bag – print or persist to taxi_db.dq_summary."""
+    """Lightweight metric bag – print or persist to bus_db.dq_summary."""
 
     def __init__(self, run_id: Optional[str] = None, table_name: str = "unknown"):
         self.run_id = run_id or get_run_id()
@@ -153,8 +153,8 @@ class PipelineMetrics:
         for k, v in self._metrics.items():
             print(f"  {k:<40} {v:>15,.2f}")
 
-    def persist(self, spark: SparkSession) -> None:
-        """Append metric rows to taxi_db.dq_summary."""
+    def persist(self, spark: SparkSession, db: str = "bus_db") -> None:
+        """Append metric rows to bus_db.dq_summary."""
         now = datetime.utcnow()
         # Match ddl/create_tables.hql: run_timestamp is BIGINT (Unix epoch microseconds).
         run_ts_us = calendar.timegm(now.timetuple()) * 1_000_000 + now.microsecond
@@ -178,4 +178,4 @@ class PipelineMetrics:
             for k, v in self._metrics.items()
         ]
         df = spark.createDataFrame(rows, schema=schema)
-        write_hive_table(df, "taxi_db", "dq_summary", mode="append")
+        write_hive_table(df, db, "dq_summary", mode="append")

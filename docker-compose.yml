@@ -48,7 +48,7 @@ services:
       - "9870:9870" # Namenode Web UI
       - "9000:9000" # HDFS RPC
     environment:
-      - CLUSTER_NAME=taxi-cluster
+      - CLUSTER_NAME=bus-cluster
     env_file:
       - ./hadoop.env
     volumes:
@@ -179,7 +179,7 @@ services:
     depends_on: [namenode, hive-metastore, hiveserver]
     environment:
       - PYTHONPATH=/opt/spark
-      - HIVE_DATABASE=taxi_db
+      - HIVE_DATABASE=bus_db
       - HIVE_JDBC_URL=jdbc:hive2://hiveserver:10000/default
       - HIVE_JDBC_USER=root
       - HIVE_QUERY_MAX_ROWS=2000
@@ -203,22 +203,23 @@ services:
     depends_on: [kafka]
     environment:
       - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
-      - BR4_TOPIC=taxi.br4.trips_completed
-      - BR5_TOPIC=taxi.br5.requests
-      - BR6_TOPIC=taxi.br6.fleet_status
-      - RAW_PARQUET_PATH=/data/streaming-data/yellow_tripdata_2025-12.parquet
+      - BR4_TOPIC=bus.br4.waypoints
+      - BR5_TOPIC=bus.br5.headway
+      - BR6_TOPIC=bus.br6.fleet_status
+      - RAW_DATA_PATH=/data/archive/sample.json
+      - MAPPING_CSV_PATH=/data/archive/vehicle_route_mapping.csv
       # Demo defaults: emit steadily and stop quickly.
       # - MODE=rate ignores real time gaps (no long sleeps)
-      # - WINDOW_MINUTES/MAX_TRIPS keeps dataset small for quick startup & short demo
+      # - WINDOW_MINUTES/MAX_EVENTS keeps dataset small for quick startup & short demo
       - MODE=rate
       - MAX_RATE=1500
       - WINDOW_MINUTES=15
-      - MAX_TRIPS=50000
-      - SKIP_SORT=1
+      - MAX_EVENTS=50000
+      - SKIP_SORT=0
       - SPEEDUP=120
       - MAX_SLEEP_SECONDS=2
     volumes:
-      - ./data/raw:/data/raw:ro
+      - ./data/archive:/data/archive:ro
       - ./data/streaming-data:/data/streaming-data:ro
 
 volumes:

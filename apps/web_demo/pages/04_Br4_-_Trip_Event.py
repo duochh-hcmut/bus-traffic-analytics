@@ -15,9 +15,8 @@ from apps.web_demo.ui_common import (
     sql_streaming_recent_star,
 )
 
-
-REQ_TITLE = "Br4 - Trip Event"
-REQ_SUBTITLE = "Recent trip events (severity filter) and counts by pickup zone."
+REQ_TITLE = "Br4 - Bus Telemetry Events"
+REQ_SUBTITLE = "Recent bus telemetry & anomaly alerts (speeding, prolonged_idle, out_of_bounds) from bus_db.bus_event."
 
 
 def main() -> None:
@@ -27,7 +26,7 @@ def main() -> None:
     st.caption(REQ_SUBTITLE)
 
     ctx = get_context()
-    fqn = f"{ctx.hive_db}.trip_event"
+    fqn = f"{ctx.hive_db}.bus_event"
 
     with st.sidebar:
         auto_refresh = st.toggle("Auto-refresh", value=False, help=f"Reload every {CACHE_TTL_STREAM}s")
@@ -70,53 +69,39 @@ def main() -> None:
     k1, k2, k3 = st.columns(3)
     k1.metric("Recent rows", f"{len(recent):,}")
     try:
-        anom = int(recent["anomaly_flag"].astype(bool).sum()) if "anomaly_flag" in recent.columns else 0
+        anom = int((recent["anomaly_flag"].astype(int) == 1).sum()) if "anomaly_flag" in recent.columns else 0
         k2.metric("Anomalies (recent)", f"{anom:,}")
     except Exception:
         k2.metric("Anomalies (recent)", "N/A")
     k3.metric("severity", severity)
 
     st.subheader("Chart")
-    st.caption("Event counts by pickup zone (join `trip` → `taxi_zone` on `trip_id`).")
+    st.caption("Event counts by route_no and alert_type.")
     try:
-        trip_tbl = f"{ctx.hive_db}.trip"
-        tz_tbl = f"{ctx.hive_db}.taxi_zone"
-        te_sql = sql_streaming_recent_projection(
+        sub_sql = sql_streaming_recent_projection(
             fqn=fqn,
             ts_col="event_timestamp",
             where_sql=sev_filter,
             limit_n=int(recent_n),
-            projection_sql="trip_id, event_timestamp",
+            projection_sql="route_no, alert_type",
         )
-        by_zone = cached_read_sql_stream(
+        by_route = cached_read_sql_stream(
             f"""
-            SELECT zone_label, COUNT(1) AS n
-            FROM (
-              SELECT
-                CASE
-                  WHEN t.pickup_zone_id IS NULL THEN 'Unknown (no trip match)'
-                  ELSE CONCAT(
-                    COALESCE(tz.zone_name, CAST(t.pickup_zone_id AS STRING)),
-                    ' (',
-                    COALESCE(tz.borough, '?'),
-                    ')'
-                  )
-                END AS zone_label
-              FROM ({te_sql}) te
-              LEFT JOIN {trip_tbl} t ON te.trip_id = t.trip_id
-              LEFT JOIN {tz_tbl} tz ON t.pickup_zone_id = tz.zone_id
-            ) x
-            GROUP BY zone_label
+            SELECT COALESCE(route_no, 'UNKNOWN') AS route_no, alert_type, COUNT(1) AS n
+            FROM ({sub_sql}) sub
+            GROUP BY COALESCE(route_no, 'UNKNOWN'), alert_type
             ORDER BY n DESC
+            LIMIT 40
             """
         )
         fig = px.bar(
-            by_zone,
-            x="zone_label",
+            by_route,
+            x="route_no",
             y="n",
-            labels={"zone_label": "pickup zone", "n": "events"},
+            color="alert_type",
+            labels={"route_no": "route", "n": "events"},
         )
-        fig.update_layout(xaxis_tickangle=-45, height=480, margin=dict(b=140))
+        fig.update_layout(xaxis_tickangle=-45, height=480, margin=dict(b=120))
         st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
         st.info("Could not render chart (missing columns or SQL error).")

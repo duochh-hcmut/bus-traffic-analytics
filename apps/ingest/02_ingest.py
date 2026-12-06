@@ -1,195 +1,207 @@
 """
-Week 2 - Task 4 (Member A)
-Ingest raw Yellow Taxi Parquet files from HDFS and write three normalized tables:
+Ingest raw HCMC Bus GPS multi-line JSON arrays and vehicle_route_mapping.csv
+from HDFS and write normalized Parquet core tables:
 
-  taxi_db.trip      → hdfs://namenode:9000/taxi/core/trip/      (partitioned by pickup_date)
-  taxi_db.fare      → hdfs://namenode:9000/taxi/core/fare/
-  taxi_db.payment   → hdfs://namenode:9000/taxi/core/payment/
-  taxi_db.taxi_zone → hdfs://namenode:9000/taxi/core/taxi_zone/  (from zone CSV)
+  bus_db.vehicle_route -> hdfs://namenode:9000/bus/core/vehicle_route/
+  bus_db.bus_waypoint  -> hdfs://namenode:9000/bus/core/waypoint/  (partitioned by event_date)
 
-Raw layout: Parquet under hdfs://namenode:9000/taxi/raw/trips/ (CSV zone file not in this folder).
-
-Actual source file columns (yellow_tripdata_2025-01.parquet):
-  VendorID, tpep_pickup_datetime, tpep_dropoff_datetime, passenger_count,
-  trip_distance, RatecodeID, store_and_fwd_flag, PULocationID, DOLocationID,
-  payment_type, fare_amount, extra, mta_tax, tip_amount, tolls_amount,
-  improvement_surcharge, total_amount, congestion_surcharge,
-  Airport_fee (capital A!), cbd_congestion_fee
+Raw layout (from ./data/archive):
+  - hdfs://namenode:9000/bus/raw/waypoints/*.json (multi-line JSON arrays)
+  - hdfs://namenode:9000/bus/raw/mappings/vehicle_route_mapping.csv
 
 Run:
-    docker exec spark-master spark-submit \\
-        --master spark://spark-master:7077 \\
+    docker exec spark-master /opt/spark/bin/spark-submit \
+        --master spark://spark-master:7077 \
         /opt/spark/apps/ingest/02_ingest.py
 """
 
-from pyspark.sql import SparkSession, DataFrame
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import Window
 from pyspark.sql import functions as F
-from pyspark.sql.types import IntegerType, StringType, StructField, StructType
+from pyspark.sql.types import (
+    BooleanType,
+    DoubleType,
+    IntegerType,
+    LongType,
+    StringType,
+    StructField,
+    StructType,
+)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-RAW_PATH       = "hdfs://namenode:9000/taxi/raw/trips"
-ZONE_CSV_PATH  = "hdfs://namenode:9000/taxi/raw/taxi_zone_lookup.csv"
+RAW_WAYPOINTS_PATH = "hdfs://namenode:9000/bus/raw/waypoints"
+MAPPING_CSV_PATH = "hdfs://namenode:9000/bus/raw/mappings/vehicle_route_mapping.csv"
 
-TRIP_PATH      = "hdfs://namenode:9000/taxi/core/trip"
-FARE_PATH      = "hdfs://namenode:9000/taxi/core/fare"
-PAYMENT_PATH   = "hdfs://namenode:9000/taxi/core/payment"
-TAXI_ZONE_PATH = "hdfs://namenode:9000/taxi/core/taxi_zone"
+WAYPOINT_PATH = "hdfs://namenode:9000/bus/core/waypoint"
+VEHICLE_ROUTE_PATH = "hdfs://namenode:9000/bus/core/vehicle_route"
 
-DB = "taxi_db"
+DB = "bus_db"
 
-ZONE_SCHEMA = StructType([
-    StructField("LocationID",   IntegerType(), True),
-    StructField("Borough",      StringType(),  True),
-    StructField("Zone",         StringType(),  True),
-    StructField("service_zone", StringType(),  True),
+RAW_WAYPOINT_SCHEMA = StructType([
+    StructField("msgType", StringType(), True),
+    StructField(
+        "msgBusWayPoint",
+        StructType([
+            StructField("vehicle", StringType(), True),
+            StructField("driver", StringType(), True),
+            StructField("speed", DoubleType(), True),
+            StructField("datetime", LongType(), True),
+            StructField("x", DoubleType(), True),
+            StructField("y", DoubleType(), True),
+            StructField("heading", DoubleType(), True),
+            StructField("ignition", BooleanType(), True),
+            StructField("aircon", BooleanType(), True),
+            StructField("working", BooleanType(), True),
+            StructField("door_up", BooleanType(), True),
+            StructField("door_down", BooleanType(), True),
+        ]),
+        True,
+    ),
+])
+
+MAPPING_SCHEMA = StructType([
+    StructField("vehicle", StringType(), True),
+    StructField("route_id", IntegerType(), True),
+    StructField("route_no", StringType(), True),
 ])
 
 
-def normalize_raw(raw: DataFrame) -> DataFrame:
+def build_vehicle_route(spark: SparkSession) -> DataFrame | None:
     """
-    Fix column inconsistencies in the raw Parquet before splitting:
-      - Rename 'Airport_fee' (capital A) → 'airport_fee' (lowercase)
-      - Assign a single trip_id shared by all three output tables
+    bus_db.vehicle_route — clean 1:1 vehicle -> primary (route_id, route_no).
+
+    vehicle_route_mapping.csv has 1,547 rows across 967 vehicles because some
+    buses alternate outbound/inbound variants (e.g. 163D / 163V). Picking a
+    deterministic primary route per vehicle prevents join fan-out downstream.
     """
-    return (
-        raw
-        .withColumnRenamed("Airport_fee", "airport_fee")
-        .withColumn("trip_id", F.monotonically_increasing_id())
-    )
-
-
-def build_trip(raw: DataFrame) -> DataFrame:
-    """taxi_db.trip — partitioned by pickup_date (YYYY-MM-DD)."""
-    return raw.select(
-        F.col("trip_id").cast("bigint"),
-        F.col("VendorID").cast("int").alias("vendor_id"),
-        F.col("tpep_pickup_datetime").alias("pickup_datetime"),
-        F.col("tpep_dropoff_datetime").alias("dropoff_datetime"),
-        F.col("PULocationID").cast("int").alias("pickup_zone_id"),
-        F.col("DOLocationID").cast("int").alias("dropoff_zone_id"),
-        F.col("passenger_count").cast("int"),
-        F.col("trip_distance").cast("double"),
-        F.col("RatecodeID").cast("int").alias("rate_code_id"),
-        F.col("store_and_fwd_flag").cast("string"),
-        # Partition key derived from timestamp (already TIMESTAMP in Parquet)
-        F.date_format("tpep_pickup_datetime", "yyyy-MM-dd").alias("pickup_date"),
-    )
-
-
-def build_fare(raw: DataFrame) -> DataFrame:
-    """taxi_db.fare — 1:1 with trip via trip_id. DOUBLE in Parquet for Hive 2 compatibility."""
-    return raw.select(
-        F.col("trip_id").cast("bigint").alias("fare_id"),   # same value as trip_id (1:1)
-        F.col("trip_id").cast("bigint"),
-        F.col("fare_amount").cast("double").alias("base_fare"),
-        F.col("extra").cast("double").alias("extra_charges"),
-        F.col("mta_tax").cast("double"),
-        F.col("improvement_surcharge").cast("double"),
-        F.col("congestion_surcharge").cast("double"),
-        F.col("airport_fee").cast("double"),
-        F.coalesce(F.col("cbd_congestion_fee"), F.lit(0.0)).cast("double").alias("cbd_congestion_fee"),
-    )
-
-
-def build_payment(raw: DataFrame) -> DataFrame:
-    """taxi_db.payment — 1:1 with trip via trip_id. DOUBLE for Hive 2 Parquet reads."""
-    return raw.select(
-        F.col("trip_id").cast("bigint").alias("payment_id"),  # same value as trip_id (1:1)
-        F.col("trip_id").cast("bigint"),
-        F.col("payment_type").cast("int"),
-        F.col("tip_amount").cast("double"),
-        F.col("tolls_amount").cast("double"),
-        F.col("total_amount").cast("double"),
-    )
-
-
-def build_taxi_zone(spark: SparkSession) -> DataFrame | None:
-    """taxi_db.taxi_zone — from taxi_zone_lookup.csv."""
     try:
-        raw_zones = (
+        raw_map = (
             spark.read
             .option("header", "true")
-            .schema(ZONE_SCHEMA)
-            .csv(ZONE_CSV_PATH)
+            .schema(MAPPING_SCHEMA)
+            .csv(MAPPING_CSV_PATH)
         )
-        # Transform/clean dimension data at ingest (ETL): avoid propagating invalid borough
-        # values into downstream marts (BR1..BR6).
-        invalid_boroughs = {"N/A", "Unknown"}
-
-        zones = (
-            raw_zones.select(
-                F.col("LocationID").cast("int").alias("zone_id"),
-                F.trim(F.col("Borough").cast("string")).alias("borough"),
-                F.trim(F.col("Zone").cast("string")).alias("zone_name"),
-                F.trim(F.col("service_zone").cast("string")).alias("service_zone"),
+        cleaned = (
+            raw_map.select(
+                F.trim(F.col("vehicle")).alias("vehicle"),
+                F.col("route_id").cast("int").alias("route_id"),
+                F.trim(F.col("route_no")).alias("route_no"),
             )
-            .filter(F.col("zone_id").isNotNull() & (F.col("zone_id") > F.lit(0)))
-            .filter(F.col("borough").isNotNull())
-            .filter(~F.col("borough").isin(list(invalid_boroughs)))
+            .filter(
+                F.col("vehicle").isNotNull()
+                & (F.col("vehicle") != "")
+                & F.col("route_id").isNotNull()
+                & F.col("route_no").isNotNull()
+            )
         )
-        return zones
-    except Exception as e:
-        print(f"  WARNING: Could not load zone CSV ({e}). taxi_zone skipped.")
+        w = Window.partitionBy("vehicle").orderBy(F.col("route_id").asc(), F.col("route_no").asc())
+        return (
+            cleaned.withColumn("_rn", F.row_number().over(w))
+            .filter(F.col("_rn") == 1)
+            .drop("_rn")
+        )
+    except Exception as exc:
+        print(f"  WARNING: Could not load vehicle_route_mapping CSV ({exc}). Skipped.")
         return None
 
 
-def write_parquet(df: DataFrame, path: str, partition_by: list = None):
+def build_bus_waypoint(raw: DataFrame) -> DataFrame:
+    """
+    Flatten MsgType_BusWayPoint JSON objects into bus_db.bus_waypoint schema.
+    Converts datetime (Unix seconds) -> ping_timestamp (BIGINT microseconds)
+    and casts boolean flags to INT (0/1/NULL) for Hive 2 Parquet compatibility.
+    """
+    flat = (
+        raw.filter(
+            (F.col("msgType") == F.lit("MsgType_BusWayPoint"))
+            & F.col("msgBusWayPoint").isNotNull()
+        )
+        .select(
+            F.col("msgType").cast("string").alias("msg_type"),
+            F.trim(F.col("msgBusWayPoint.vehicle")).alias("vehicle"),
+            F.trim(F.col("msgBusWayPoint.driver")).alias("driver"),
+            F.col("msgBusWayPoint.datetime").cast("bigint").alias("raw_dt_sec"),
+            F.col("msgBusWayPoint.x").cast("double").alias("longitude"),
+            F.col("msgBusWayPoint.y").cast("double").alias("latitude"),
+            F.col("msgBusWayPoint.speed").cast("double").alias("speed"),
+            F.col("msgBusWayPoint.heading").cast("double").alias("heading"),
+            F.col("msgBusWayPoint.ignition").cast("int").alias("ignition"),
+            F.col("msgBusWayPoint.aircon").cast("int").alias("aircon"),
+            F.col("msgBusWayPoint.working").cast("int").alias("working"),
+            F.col("msgBusWayPoint.door_up").cast("int").alias("door_up"),
+            F.col("msgBusWayPoint.door_down").cast("int").alias("door_down"),
+        )
+        .filter(
+            F.col("vehicle").isNotNull()
+            & (F.col("vehicle") != "")
+            & F.col("raw_dt_sec").isNotNull()
+            & F.col("longitude").isNotNull()
+            & F.col("latitude").isNotNull()
+        )
+    )
+
+    return flat.select(
+        F.monotonically_increasing_id().cast("bigint").alias("waypoint_id"),
+        "msg_type",
+        "vehicle",
+        "driver",
+        (F.col("raw_dt_sec") * F.lit(1_000_000)).cast("bigint").alias("ping_timestamp"),
+        "longitude",
+        "latitude",
+        "speed",
+        "heading",
+        "ignition",
+        "aircon",
+        "working",
+        "door_up",
+        "door_down",
+        F.date_format(F.timestamp_seconds(F.col("raw_dt_sec")), "yyyy-MM-dd").alias("event_date"),
+    )
+
+
+def write_parquet(df: DataFrame, path: str, partition_by: list[str] | None = None) -> None:
     writer = df.write.mode("overwrite").option("compression", "snappy")
     if partition_by:
         writer = writer.partitionBy(*partition_by)
     writer.parquet(path)
 
 
-def main():
+def main() -> None:
     spark = (
         SparkSession.builder
-        .appName("W2_A_Ingest")
+        .appName("W2_A_BusIngest")
         .enableHiveSupport()
         .config("spark.sql.session.timeZone", "UTC")
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
 
-    # ── 1. Read raw Parquet (schema inferred automatically) ───────────────────
-    print(f"[ingest] Reading: {RAW_PATH}")
-    raw = spark.read.parquet(RAW_PATH)  # directory: /taxi/raw/trips (CSV stays in /taxi/raw/)
-    raw = normalize_raw(raw)
-    # Do not cache() before count(): storage + shuffle peaks RAM and triggers OOM (exit 137)
-    # on small Docker workers. One count + three writes re-scans Parquet from HDFS (acceptable here).
-    total = raw.count()
-    print(f"  Raw records : {total:,}")
-    print(f"  Columns     : {raw.columns}")
+    # ── 1. vehicle_route dimension ────────────────────────────────────────────
+    print(f"[ingest] Writing vehicle_route from {MAPPING_CSV_PATH}...")
+    routes_df = build_vehicle_route(spark)
+    if routes_df is not None:
+        write_parquet(routes_df, VEHICLE_ROUTE_PATH)
+        print(f"  Unique vehicles mapped: {routes_df.count():,}")
 
-    # ── 2. taxi_zone (independent of raw) ────────────────────────────────────
-    print("\n[ingest] Writing taxi_zone...")
-    zones_df = build_taxi_zone(spark)
-    if zones_df is not None:
-        write_parquet(zones_df, TAXI_ZONE_PATH)
-        print(f"  Zones written: {zones_df.count()}")
+    # ── 2. Read multi-line JSON arrays from HDFS ──────────────────────────────
+    print(f"\n[ingest] Reading multi-line JSON waypoints: {RAW_WAYPOINTS_PATH}")
+    raw = (
+        spark.read
+        .option("multiLine", "true")
+        .schema(RAW_WAYPOINT_SCHEMA)
+        .json(RAW_WAYPOINTS_PATH)
+    )
 
-    # ── 3. trip ───────────────────────────────────────────────────────────────
-    print("\n[ingest] Writing trip...")
-    trip_df = build_trip(raw)
-    write_parquet(trip_df, TRIP_PATH, partition_by=["pickup_date"])
-    print(f"  Trip rows written: {total:,}")
+    waypoint_df = build_bus_waypoint(raw)
+    print(f"\n[ingest] Writing bus_waypoint to {WAYPOINT_PATH} (partitioned by event_date)...")
+    write_parquet(waypoint_df, WAYPOINT_PATH, partition_by=["event_date"])
 
-    # ── 4. fare ───────────────────────────────────────────────────────────────
-    print("\n[ingest] Writing fare...")
-    fare_df = build_fare(raw)
-    write_parquet(fare_df, FARE_PATH)
-    print(f"  Fare rows written: {total:,}")
-
-    # ── 5. payment ────────────────────────────────────────────────────────────
-    print("\n[ingest] Writing payment...")
-    payment_df = build_payment(raw)
-    write_parquet(payment_df, PAYMENT_PATH)
-    print(f"  Payment rows written: {total:,}")
-
-    # ── 6. Register Hive partitions ───────────────────────────────────────────
+    # ── 3. Register Hive partitions ───────────────────────────────────────────
     print("\n[ingest] Refreshing Hive partitions...")
     spark.sql(f"CREATE DATABASE IF NOT EXISTS {DB}")
-    spark.sql(f"MSCK REPAIR TABLE {DB}.trip")
-    print("  Done.")
+    spark.sql(f"MSCK REPAIR TABLE {DB}.bus_waypoint")
+    total = spark.table(f"{DB}.bus_waypoint").count()
+    print(f"  bus_waypoint rows registered: {total:,}")
 
     print("\n[ingest] All done.")
     spark.stop()

@@ -1,9 +1,9 @@
 """
-Smoke checks for BR3 (route_stats) and BR4 (trip_event) outputs.
+Smoke checks for BR3 (bus_db.route_stats) and BR4 (bus_db.bus_event).
 
 Run:
-    docker exec spark-master /opt/spark/bin/spark-submit \\
-        --master spark://spark-master:7077 \\
+    docker exec spark-master /opt/spark/bin/spark-submit \
+        --master spark://spark-master:7077 \
         /opt/spark/apps/quality/br3_br4_smoke_check.py
 """
 
@@ -21,15 +21,14 @@ from pyspark.sql import functions as F
 
 from pipeline.pipeline_utils import PipelineMetrics, get_spark, log_step
 
-DB = "taxi_db"
+DB = "bus_db"
 
 BR3_TABLE = f"{DB}.route_stats"
-BR3_PATH = "hdfs://namenode:9000/taxi/batch/route_stats"
-
-BR4_TABLE = f"{DB}.trip_event"
+BR4_TABLE = f"{DB}.bus_event"
 
 TIME_SLOTS = ("morning", "afternoon", "evening", "night")
-ALERT_TYPES = ("long_trip", "long_route", "idle", "none")
+ALERT_TYPES = ("out_of_bounds", "speeding", "prolonged_idle", "none")
+EVENT_TYPES = ("waypoint", "speed_alert", "idle_alert", "geo_alert")
 
 
 def _assert(condition: bool, message: str) -> None:
@@ -50,39 +49,40 @@ def check_br3(spark) -> None:
     metrics.record_count("rows_total", df)
 
     required = [
+        "stats_id",
         "route_id",
-        "pickup_zone_id",
-        "dropoff_zone_id",
+        "route_no",
         "time_slot",
-        "avg_duration_min",
-        "avg_distance_km",
-        "trip_count",
+        "avg_speed_kmh",
+        "max_speed_kmh",
+        "active_buses",
+        "total_pings",
+        "door_events",
+        "period_date",
     ]
     _require_cols(df, required, "BR3")
 
     if df.limit(1).count() == 0:
-        log_step("[BR3] No rows (run 30_br3 after cleaning). Schema OK.")
+        log_step("[BR3] No rows (run BR3 batch job). Schema OK.")
         return
 
     bad_slot = df.filter(~F.col("time_slot").isin(list(TIME_SLOTS))).count()
     metrics.record("bad_time_slot_rows", bad_slot)
 
-    bad_trips = df.filter(F.col("trip_count") <= 0).count()
-    metrics.record("bad_trip_count_rows", bad_trips)
+    bad_pings = df.filter(F.col("total_pings") <= 0).count()
+    metrics.record("bad_ping_count_rows", bad_pings)
 
-    bad_null = df.filter(
-        F.col("pickup_zone_id").isNull() | F.col("dropoff_zone_id").isNull()
-    ).count()
-    metrics.record("bad_null_zone_rows", bad_null)
+    bad_null = df.filter(F.col("route_id").isNull() | F.col("route_no").isNull()).count()
+    metrics.record("bad_null_route_rows", bad_null)
 
     metrics.print_summary()
     _assert(bad_slot == 0, "[BR3] time_slot not in {morning, afternoon, evening, night}.")
-    _assert(bad_trips == 0, "[BR3] Found trip_count <= 0.")
-    _assert(bad_null == 0, "[BR3] Null zone ids found.")
+    _assert(bad_pings == 0, "[BR3] Found total_pings <= 0.")
+    _assert(bad_null == 0, "[BR3] Null route ids found.")
 
 
 def check_br4(spark) -> None:
-    metrics = PipelineMetrics(table_name="br4_trip_event_smoke")
+    metrics = PipelineMetrics(table_name="br4_bus_event_smoke")
 
     log_step(f"[BR4] Reading Hive table: {BR4_TABLE}")
     df = spark.table(BR4_TABLE)
@@ -90,9 +90,14 @@ def check_br4(spark) -> None:
 
     required = [
         "event_id",
-        "trip_id",
+        "vehicle",
+        "route_id",
+        "route_no",
         "event_type",
         "event_timestamp",
+        "speed_kmh",
+        "longitude",
+        "latitude",
         "anomaly_flag",
         "alert_type",
         "severity",
@@ -107,7 +112,7 @@ def check_br4(spark) -> None:
     bad_alert = df.filter(~F.col("alert_type").isin(list(ALERT_TYPES))).count()
     metrics.record("bad_alert_type_rows", bad_alert)
 
-    bad_type = df.filter(~F.col("event_type").isin(["start", "end"])).count()
+    bad_type = df.filter(~F.col("event_type").isin(list(EVENT_TYPES))).count()
     metrics.record("bad_event_type_rows", bad_type)
 
     bad_ts = df.filter(F.col("event_timestamp").isNull()).count()
@@ -115,16 +120,14 @@ def check_br4(spark) -> None:
 
     metrics.print_summary()
     _assert(bad_alert == 0, "[BR4] alert_type not in expected set.")
-    _assert(bad_type == 0, "[BR4] event_type not in {start, end}.")
+    _assert(bad_type == 0, "[BR4] event_type not in expected set.")
     _assert(bad_ts == 0, "[BR4] Null event_timestamp.")
 
 
 def main() -> None:
-    spark = get_spark("Smoke_BR3_BR4")
-
+    spark = get_spark("Smoke_Bus_BR3_BR4")
     check_br3(spark)
     check_br4(spark)
-
     print("[br3_br4_smoke_check] PASS")
     spark.stop()
 

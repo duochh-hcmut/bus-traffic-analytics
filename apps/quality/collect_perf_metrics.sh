@@ -18,6 +18,13 @@
 
 set -euo pipefail
 
+# Prevent Git Bash (MSYS2 on Windows) from converting container/HDFS POSIX paths
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL="*"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 REPORT_MD="${REPORT_MD:-docs/perf_metrics_for_report.md}"
@@ -30,7 +37,7 @@ log_block() {
   shift
   local start end sec
   start=$(date +%s)
-  "$@" >/tmp/perf_"${tag}".out 2>&1 || true
+  "$@" >"$TMP_DIR/perf_${tag}.out" 2>&1 || true
   end=$(date +%s)
   sec=$((end - start))
   echo ""
@@ -38,7 +45,7 @@ log_block() {
   echo "- **Latency (wall):** ${sec}s"
   echo "- **Last lines (stdout/stderr):**"
   echo '```'
-  tail -n 15 "/tmp/perf_${tag}.out" | sed 's/^/  /'
+  tail -n 15 "$TMP_DIR/perf_${tag}.out" | sed 's/^/  /'
   echo '```'
 }
 
@@ -52,9 +59,9 @@ count_table() {
   # CSV body: prefer a whole line that is only digits (COUNT result).
   # grep returns 1 when there is no match — with set -e + pipefail that would
   # abort the script unless each extraction is guarded.
-  val=$(echo "$out" | grep -E '^[0-9]+$' | tail -1) || true
+  val=$(echo "$out" | grep -E '^[0-9]+$' | tail -n 1) || true
   if [[ -z "$val" ]]; then
-    val=$(echo "$out" | grep -oE '[0-9]{3,}' | tail -1) || true
+    val=$(echo "$out" | grep -oE '[0-9]{3,}' | tail -n 1) || true
   fi
   [[ -z "$val" ]] && val="NA"
   echo "- **${table}** COUNT: ${val} (query wall: ${sec}s)"
@@ -67,11 +74,11 @@ parse_compose_sim() {
   # Defaults if grep misses
   local f="${ROOT}/docker-compose.yml"
   local mode max_rate win max_trips
-  mode=$(grep -E '^\s+- MODE=' "$f" | head -1 | sed 's/.*MODE=//' | tr -d ' "\r' || echo "rate")
-  max_rate=$(grep -E '^\s+- MAX_RATE=' "$f" | head -1 | sed 's/.*MAX_RATE=//' | tr -d ' "\r' || echo "1500")
-  win=$(grep -E '^\s+- WINDOW_MINUTES=' "$f" | head -1 | sed 's/.*WINDOW_MINUTES=//' | tr -d ' "\r' || echo "15")
-  max_trips=$(grep -E '^\s+- MAX_TRIPS=' "$f" | head -1 | sed 's/.*MAX_TRIPS=//' | tr -d ' "\r' || echo "50000")
-  echo "$mode" "$max_rate" "$win" "$max_trips"
+  mode=$(grep -E '^[[:space:]]+- MODE=' "$f" | head -n 1 | sed 's/.*MODE=//' | tr -d ' "\r' || echo "rate")
+  max_rate=$(grep -E '^[[:space:]]+- MAX_RATE=' "$f" | head -n 1 | sed 's/.*MAX_RATE=//' | tr -d ' "\r' || echo "1500")
+  win=$(grep -E '^[[:space:]]+- WINDOW_MINUTES=' "$f" | head -n 1 | sed 's/.*WINDOW_MINUTES=//' | tr -d ' "\r' || echo "15")
+  max_events=$(grep -E '^[[:space:]]+- MAX_EVENTS=' "$f" | head -n 1 | sed 's/.*MAX_EVENTS=//' | tr -d ' "\r' || echo "50000")
+  echo "$mode" "$max_rate" "$win" "$max_events"
 }
 
 run_appendix() {
@@ -87,7 +94,7 @@ run_appendix() {
   local ev4 ev5 ev6
   ev4="$trips_per_s"
   ev5="$trips_per_s"
-  ev6=$((trips_per_s * 2))
+  ev6="$trips_per_s"
 
   {
     echo ""
@@ -96,19 +103,19 @@ run_appendix() {
     echo "_Generated: ${ts} — host: $(hostname)_"
     echo ""
     echo "### Hive COUNT(*) timing (read-only; đại diện throughput đọc mart/core)"
-    count_table "taxi_db.trip"
-    count_table "taxi_db.trips_cleaned"
-    count_table "taxi_db.demand_heatmap"
-    count_table "taxi_db.zone_revenue"
-    count_table "taxi_db.route_stats"
+    count_table "bus_db.bus_waypoint"
+    count_table "bus_db.bus_waypoint_cleaned"
+    count_table "bus_db.demand_heatmap"
+    count_table "bus_db.route_operations"
+    count_table "bus_db.route_stats"
     echo ""
     echo "### Simulator (từ docker-compose.yml)"
     echo "- **MODE:** ${mode}"
-    echo "- **MAX_RATE (trips/s cap):** ${max_rate}"
-    echo "- **WINDOW_MINUTES (pickup slice):** ${win}"
-    echo "- **MAX_TRIPS:** ${max_trips}"
+    echo "- **MAX_RATE (events/s cap):** ${max_rate}"
+    echo "- **WINDOW_MINUTES (event slice):** ${win}"
+    echo "- **MAX_EVENTS:** ${max_trips}"
     echo "- **Kafka window replayed (calendar span of slice):** ${win} min (cùng WINDOW_MINUTES)"
-    echo "- **Events/s (ước tính tối đa, MODE=rate, đạt cap):** BR4 ≈ ${ev4}/s; BR5 ≈ ${ev5}/s; BR6 ≈ ${ev6}/s (1+1+2 messages per trip)"
+    echo "- **Events/s (ước tính tối đa, MODE=rate, đạt cap):** BR4 ≈ ${ev4}/s; BR5 ≈ ${ev5}/s; BR6 ≈ ${ev6}/s (1+1+1 messages per waypoint)"
     echo "- **Micro-batch interval (Spark default processing):** quan sát Spark Structured Streaming UI (driver :404x) khi chạy \`run_stream.sh all\`; thường vài giây–vài chục giây tùy tải Docker — điền tay vào bảng chính nếu cần."
     echo ""
 
@@ -122,16 +129,22 @@ run_appendix() {
     else
       echo "_SKIP full job timing (set \`RUN_SPARK_JOBS=1\` to measure ingest/clean/batch wall time)._"
     fi
-  } > /tmp/perf_appendix.md
+  } > "$TMP_DIR/perf_appendix.md"
 
   # Replace block PERF_RUN_LOG in REPORT_MD
   if [[ ! -f "$REPORT_MD" ]]; then
     echo "Missing $REPORT_MD — create it from repo template first." >&2
     exit 1
   fi
-  awk -v incfile="/tmp/perf_appendix.md" '
-    /^<!-- PERF_RUN_LOG_START -->$/ { print; system("cat " incfile); skip=1; next }
-    /^<!-- PERF_RUN_LOG_END -->$/   { skip=0; print; next }
+  awk -v incfile="$TMP_DIR/perf_appendix.md" '
+    /^<!-- PERF_RUN_LOG_START -->$/ {
+      print
+      while ((getline line < incfile) > 0) print line
+      close(incfile)
+      skip=1
+      next
+    }
+    /^<!-- PERF_RUN_LOG_END -->$/ { skip=0; print; next }
     skip==1 { next }
     { print }
   ' "$REPORT_MD" > "${REPORT_MD}.new" && mv "${REPORT_MD}.new" "$REPORT_MD"

@@ -1,272 +1,281 @@
 -- =============================================================================
--- DDL: taxi_db — Full schema for CO5173 Ride-sharing & Traffic Analytics
--- Based on: docs/database_schema.md
+-- DDL: bus_db — Full schema for HCMC Bus GPS Telemetry & Traffic Analytics
+-- Dataset: ./data/archive (sample.json, part1/*.json, part2/*.json,
+--          vehicle_route_mapping.csv)
 --
 -- Layers:
---   Raw TLC Parquet: hdfs:///taxi/raw/trips/ — read only via Spark (02_ingest.py), not Hive 2
---   Core Input  : taxi_zone, trip, fare, payment
---   Cleaned     : trips_cleaned (denormalized, post-cleaning)
---   Batch Output: demand_heatmap, zone_revenue, route_stats
---   Stream Out  : trip_event, surge_zone, fleet_status
+--   Raw JSON    : hdfs:///bus/raw/waypoints/ — multi-line JSON arrays, read via
+--                 Spark (multiLine=true), NOT Hive 2 TEXTFILE/JsonSerDe
+--   Raw CSV     : hdfs:///bus/raw/mappings/vehicle_route_mapping.csv
+--   Core Input  : vehicle_route, bus_waypoint
+--   Cleaned     : bus_waypoint_cleaned (denormalized, post-cleaning)
+--   Batch Output: demand_heatmap, demand_heatmap_mr_rdd, route_operations, route_stats
+--   Stream Out  : bus_event, route_headway, fleet_status
 --   Internal    : dq_summary
 --
--- Canonical types match Spark 4 Parquet (DOUBLE for distances / floats in cleaned layer).
--- Datetime columns exposed to Hive 2 are BIGINT = Unix epoch *microseconds* (Spark Parquet
--- TIMESTAMP_MICROS). Use views (v_trip_full, …) for real TIMESTAMP. Hive 2 TIMESTAMP + Spark
--- Parquet caused LongWritable vs TimestampWritable in Beeline/DBeaver.
--- Full wipe + recreate:  bash ddl/clear_test_data.sh  (required after changing column types)
+-- Hive 2.3 + Spark 4.0.2 compatibility rules:
+--   - Parquet timestamps are stored as BIGINT = Unix epoch *microseconds*
+--     (Spark TIMESTAMP_MICROS). Use views (v_bus_waypoint_full, ...) for
+--     TIMESTAMP columns in Beeline/DBeaver.
+--   - Raw JSON `msgBusWayPoint.datetime` is Unix epoch *seconds* (e.g. 1742712445);
+--     Spark ingest converts seconds -> microseconds (BIGINT * 1,000,000 or
+--     TIMESTAMP) when writing Parquet.
+--   - Raw JSON boolean flags (ignition, aircon, working, door_up, door_down)
+--     and cleaning/streaming flags are stored as INT (0/1/NULL) in Parquet
+--     because Hive 2.3 Parquet SerDe can fail on Spark Parquet BOOLEAN.
+--   - Numeric metrics use DOUBLE (not DECIMAL) to avoid ParquetDecodingException.
+--
+-- Full wipe + recreate:  bash ddl/clear_test_data.sh
 --
 -- How to run:
 --   bash ddl/init_schema.sh
 -- or manually:
 --   docker exec -it hiveserver beeline -u jdbc:hive2://localhost:10000 \
---     -e "CREATE DATABASE IF NOT EXISTS taxi_db;"
+--     -e "CREATE DATABASE IF NOT EXISTS bus_db;"
 --   docker exec -it hiveserver beeline -u jdbc:hive2://localhost:10000 \
 --     -f /opt/ddl/create_tables.hql
 -- =============================================================================
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- 0. Raw TLC Yellow Taxi Parquet — NOT a Hive table (intentionally)
+-- 0. Raw Bus Waypoint JSON Arrays — NOT a Hive table (intentionally)
 --
---    Path: hdfs://namenode:9000/taxi/raw/trips/   (CSV zone lookup: .../taxi/raw/*.csv)
---    Ingest: apps/ingest/02_ingest.py uses spark.read.parquet(RAW_PATH).
+--    Path  : hdfs://namenode:9000/bus/raw/waypoints/
+--    Source: data/archive/sample.json, part1/sub_raw_*.json, part2/sub_raw_*.json
 --
---    Why: NYC / Spark-produced Parquet often has ColumnMetaData.codec unset (null). Hive 2.3’s
---    bundled Parquet thrift reader requires `codec` → Beeline/DBeaver fail with:
---    "Required field 'codec' was not present".
---    Fixing would mean rewriting all raw files through Spark or upgrading Hive — unnecessary
---    because the pipeline never reads raw via Hive.
+--    Why: All JSON files in data/archive are pretty-printed multi-line JSON
+--    arrays (`[ { "msgType": "MsgType_BusWayPoint", "msgBusWayPoint": {...} }, ... ]`),
+--    not newline-delimited JSON (NDJSON). Hive 2.3 TEXTFILE + JsonSerDe reads
+--    line-by-line and fails to parse multi-line JSON arrays.
 --
---    To inspect raw in Spark: spark.read.parquet("hdfs://namenode:9000/taxi/raw/trips").show()
+--    Ingest via Spark instead:
+--      spark.read.option("multiLine", "true").json("hdfs://namenode:9000/bus/raw/waypoints")
 -- ─────────────────────────────────────────────────────────────────────────────
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- CORE INPUT LAYER
 -- ─────────────────────────────────────────────────────────────────────────────
 
--- 1. TAXI_ZONE — Reference / Dimension Table
---    265 NYC taxi zones sourced from nyc_taxi_zone_reference.csv
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.taxi_zone (
-    zone_id      INT,
-    borough      STRING,
-    zone_name    STRING,
-    service_zone STRING
+-- 1. VEHICLE_ROUTE_MAPPING — Raw CSV Lookup (directly queryable in Hive)
+--    Sourced from data/archive/vehicle_route_mapping.csv
+--    Columns: vehicle,route_id,route_no (1,547 rows; 967 unique vehicles,
+--    including outbound/inbound route pairs such as 163D / 163V).
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.vehicle_route_mapping (
+    vehicle  STRING,
+    route_id INT,
+    route_no STRING
+)
+ROW FORMAT DELIMITED
+FIELDS TERMINATED BY ','
+STORED AS TEXTFILE
+LOCATION 'hdfs://namenode:9000/bus/raw/mappings/'
+TBLPROPERTIES ("skip.header.line.count"="1");
+
+-- 2. VEHICLE_ROUTE — Core Parquet Dimension Table (written by Spark ingest)
+--    Normalized/deduplicated Parquet copy of vehicle_route_mapping.csv.
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.vehicle_route (
+    vehicle  STRING,
+    route_id INT,
+    route_no STRING
 )
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/core/taxi_zone/'
+LOCATION 'hdfs://namenode:9000/bus/core/vehicle_route/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
--- 2. TRIP — Central Fact Table
---    One record per completed taxi trip. Partitioned by pickup_date (date-level).
---    Loaded from NYC TLC Yellow Taxi Parquet files by 02_csv_to_parquet.py.
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.trip (
-    trip_id            BIGINT,
-    vendor_id          INT,
-    pickup_datetime    BIGINT,
-    dropoff_datetime   BIGINT,
-    pickup_zone_id     INT,
-    dropoff_zone_id    INT,
-    passenger_count    INT,
-    trip_distance      DOUBLE,
-    rate_code_id       INT,
-    store_and_fwd_flag STRING
+-- 3. BUS_WAYPOINT — Standardized Core Fact Table
+--    One record per MsgType_BusWayPoint event flattened from msgBusWayPoint.
+--    All optional JSON fields (driver, speed, heading, ignition, aircon,
+--    working, door_up, door_down) are preserved as nullable columns.
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.bus_waypoint (
+    waypoint_id    BIGINT,
+    msg_type       STRING,
+    vehicle        STRING,
+    driver         STRING,
+    ping_timestamp BIGINT,   -- Unix epoch microseconds (raw datetime * 1,000,000)
+    longitude      DOUBLE,   -- msgBusWayPoint.x
+    latitude       DOUBLE,   -- msgBusWayPoint.y
+    speed          DOUBLE,   -- msgBusWayPoint.speed (nullable)
+    heading        DOUBLE,   -- msgBusWayPoint.heading (nullable)
+    ignition       INT,      -- 0/1/NULL from msgBusWayPoint.ignition
+    aircon         INT,      -- 0/1/NULL from msgBusWayPoint.aircon
+    working        INT,      -- 0/1/NULL from msgBusWayPoint.working
+    door_up        INT,      -- 0/1/NULL from msgBusWayPoint.door_up
+    door_down      INT       -- 0/1/NULL from msgBusWayPoint.door_down
 )
-PARTITIONED BY (pickup_date STRING)   -- YYYY-MM-DD; derived from pickup_datetime
+PARTITIONED BY (event_date STRING)   -- YYYY-MM-DD derived from ping_timestamp
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/core/trip/'
+LOCATION 'hdfs://namenode:9000/bus/core/waypoint/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
-MSCK REPAIR TABLE taxi_db.trip;
+MSCK REPAIR TABLE bus_db.bus_waypoint;
 
--- 3. FARE — Itemized Fare (1:1 with TRIP)
---    DOUBLE (not DECIMAL): Hive 2 Parquet serde + Spark decimal encoding → ParquetDecodingException.
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.fare (
-    fare_id               BIGINT,
-    trip_id               BIGINT,
-    base_fare             DOUBLE,
-    extra_charges         DOUBLE,
-    mta_tax               DOUBLE,
-    improvement_surcharge DOUBLE,
-    congestion_surcharge  DOUBLE,
-    airport_fee           DOUBLE,
-    cbd_congestion_fee    DOUBLE
-)
-STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/core/fare/'
-TBLPROPERTIES ("parquet.compression"="SNAPPY");
-
--- 4. PAYMENT — Payment Details (1:1 with TRIP)
---    DOUBLE: same Hive 2 + Parquet compatibility as fare.
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.payment (
-    payment_id   BIGINT,
-    trip_id      BIGINT,
-    payment_type INT,
-    tip_amount   DOUBLE,
-    tolls_amount DOUBLE,
-    total_amount DOUBLE
-)
-STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/core/payment/'
-TBLPROPERTIES ("parquet.compression"="SNAPPY");
-
--- 5. TRIPS_CLEANED — Denormalized cleaned data (from 00_data_cleaning.py)
---    is_cash / is_no_tip as INT (0/1): Hive 2 often fails on Spark Parquet BOOLEAN.
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.trips_cleaned (
-    trip_id            BIGINT,
-    vendor_id          INT,
-    pickup_datetime    BIGINT,
-    dropoff_datetime   BIGINT,
-    passenger_count    INT,
-    trip_distance      DOUBLE,
-    pickup_zone        INT,
-    dropoff_zone       INT,
-    fare_amount        DOUBLE,
-    tip_amount         DOUBLE,
-    total_amount       DOUBLE,
-    payment_type       INT,
-    trip_duration_min  DOUBLE,
-    is_cash            INT,
-    is_no_tip          INT
+-- 4. BUS_WAYPOINT_CLEANED — Cleaned & Denormalized Staging/Cleaned Layer
+--    Joined with vehicle_route and filtered/cleaned (GPS bounds, speed, nulls).
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.bus_waypoint_cleaned (
+    waypoint_id    BIGINT,
+    vehicle        STRING,
+    route_id       INT,
+    route_no       STRING,
+    driver         STRING,
+    ping_timestamp BIGINT,   -- Unix epoch microseconds
+    longitude      DOUBLE,
+    latitude       DOUBLE,
+    speed_kmh      DOUBLE,
+    heading        DOUBLE,
+    ignition       INT,
+    aircon         INT,
+    working        INT,
+    door_up        INT,
+    door_down      INT,
+    is_valid_hcmc  INT       -- 0/1 flag (INT for Hive 2 Parquet compatibility)
 )
 PARTITIONED BY (year INT, month INT)
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/cleaned/'
+LOCATION 'hdfs://namenode:9000/bus/cleaned/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
+MSCK REPAIR TABLE bus_db.bus_waypoint_cleaned;
+
 -- ─────────────────────────────────────────────────────────────────────────────
--- BATCH OUTPUT LAYER  (written by Spark batch jobs, weeks 3–4)
+-- BATCH OUTPUT LAYER
 -- ─────────────────────────────────────────────────────────────────────────────
 
--- 5. DEMAND_HEATMAP — BR1: Demand Heatmap Analysis
---    Aggregated trip demand per zone per hour. Partitioned by period_date.
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.demand_heatmap (
+-- 5. DEMAND_HEATMAP — BR1: Route Ping Density Analysis (DataFrame mart)
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.demand_heatmap (
     heatmap_id     BIGINT,
-    zone_id        INT,
+    route_id       INT,
+    route_no       STRING,
     hour_slot      INT,
-    trip_count     INT,
-    demand_density DOUBLE,
-    borough        STRING
+    ping_count     INT,
+    unique_buses   INT,
+    demand_density DOUBLE
 )
 PARTITIONED BY (period_date STRING)   -- YYYY-MM-DD
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/batch/demand_heatmap/'
+LOCATION 'hdfs://namenode:9000/bus/batch/demand_heatmap/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
--- 6. ZONE_REVENUE — BR2: Zone-based Revenue Analytics
---    Daily revenue and efficiency metrics per pickup zone. Partitioned by period_date.
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.zone_revenue (
-    revenue_id      BIGINT,
-    zone_id         INT,
-    total_revenue   DECIMAL(12,2),
-    total_trips     INT,
-    avg_fare        DECIMAL(8,2),
-    avg_tip_rate    DOUBLE,
-    avg_distance_km DOUBLE,
-    revenue_per_km  DOUBLE
+-- 6. DEMAND_HEATMAP_MR_RDD — BR1: MapReduce-style RDD benchmark output
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.demand_heatmap_mr_rdd (
+    heatmap_id     BIGINT,
+    route_id       INT,
+    route_no       STRING,
+    hour_slot      INT,
+    ping_count     INT,
+    unique_buses   INT,
+    demand_density DOUBLE
 )
 PARTITIONED BY (period_date STRING)   -- YYYY-MM-DD
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/batch/zone_revenue/'
+LOCATION 'hdfs://namenode:9000/bus/batch/demand_heatmap_mr_rdd/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
--- 7. ROUTE_STATS — BR3: Route Optimization Preparation
---    Avg travel time & distance per origin-destination zone pair × time slot.
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.route_stats (
-    route_id         BIGINT,
-    pickup_zone_id   INT,
-    dropoff_zone_id  INT,
-    time_slot        STRING,
-    avg_duration_min DOUBLE,
-    avg_distance_km  DOUBLE,
-    trip_count       INT
+-- 7. ROUTE_OPERATIONS — BR2: Route Operational Efficiency & Service Analytics
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.route_operations (
+    ops_id            BIGINT,
+    route_id          INT,
+    route_no          STRING,
+    total_pings       INT,
+    active_buses      INT,
+    active_drivers    INT,
+    avg_speed_kmh     DOUBLE,
+    ignition_on_pct   DOUBLE,
+    aircon_on_pct     DOUBLE,
+    door_events       INT,
+    total_distance_km DOUBLE
 )
+PARTITIONED BY (period_date STRING)   -- YYYY-MM-DD
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/batch/route_stats/'
+LOCATION 'hdfs://namenode:9000/bus/batch/route_operations/'
+TBLPROPERTIES ("parquet.compression"="SNAPPY");
+
+-- 8. ROUTE_STATS — BR3: Velocity & Route Performance Metrics
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.route_stats (
+    stats_id      BIGINT,
+    route_id      INT,
+    route_no      STRING,
+    time_slot     STRING,
+    avg_speed_kmh DOUBLE,
+    max_speed_kmh DOUBLE,
+    active_buses  INT,
+    total_pings   INT,
+    door_events   INT
+)
+PARTITIONED BY (period_date STRING)   -- YYYY-MM-DD
+STORED AS PARQUET
+LOCATION 'hdfs://namenode:9000/bus/batch/route_stats/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- STREAMING OUTPUT LAYER  (written by Spark Structured Streaming, weeks 4–5)
--- All streaming tables are append-only.
+-- STREAMING OUTPUT LAYER (Spark Structured Streaming)
+-- All streaming tables are append-only; flags use INT (0/1) for Hive 2 safety.
 -- ─────────────────────────────────────────────────────────────────────────────
 
--- 8. TRIP_EVENT — BR4: Real-time Trip Monitoring
---    Individual trip events with anomaly detection flags (10-min watermark).
---    Flags: long_trip (>60 min) | idle (>20 min between trips in same zone)
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.trip_event (
+-- 8. BUS_EVENT — BR4: Real-time Telemetry Anomaly Monitoring
+--    Flags: speeding, prolonged_idle, out_of_bounds, door_anomaly
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.bus_event (
     event_id         BIGINT,
-    trip_id          BIGINT,
+    vehicle          STRING,
+    route_id         INT,
+    route_no         STRING,
     event_type       STRING,
-    event_timestamp  BIGINT,
-    anomaly_flag     BOOLEAN,
+    event_timestamp  BIGINT,   -- Unix epoch microseconds
+    speed_kmh        DOUBLE,
+    longitude        DOUBLE,
+    latitude         DOUBLE,
+    anomaly_flag     INT,      -- 0/1
     alert_type       STRING,
     severity         STRING,
-    stream_watermark BIGINT
+    stream_watermark BIGINT    -- Unix epoch microseconds
 )
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/stream/trip_event/'
+LOCATION 'hdfs://namenode:9000/bus/stream/bus_event/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
--- 9. SURGE_ZONE — BR5: Dynamic Surge Pricing Trigger
---    Zone-level demand/supply ratio over 5-minute tumbling windows.
---    trigger_flag = TRUE when demand_supply_ratio > 1.5
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.surge_zone (
-    surge_id             BIGINT,
-    zone_id              INT,
-    window_start         BIGINT,
-    window_end           BIGINT,
-    demand_count         INT,
-    supply_count         INT,
-    demand_supply_ratio  DOUBLE,
-    surge_multiplier     DOUBLE,
-    trigger_flag         BOOLEAN
+-- 9. ROUTE_HEADWAY — BR5: Real-time Bus Bunching / Headway Monitoring
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.route_headway (
+    headway_id       BIGINT,
+    route_id         INT,
+    route_no         STRING,
+    window_start     BIGINT,   -- Unix epoch microseconds
+    window_end       BIGINT,   -- Unix epoch microseconds
+    active_buses     INT,
+    avg_speed_kmh    DOUBLE,
+    avg_headway_min  DOUBLE,
+    bunching_flag    INT       -- 0/1
 )
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/stream/surge_zone/'
+LOCATION 'hdfs://namenode:9000/bus/stream/route_headway/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
--- 10. FLEET_STATUS — BR6: Fleet Utilization Dashboard
---     Per-zone fleet utilization over 1-minute sliding windows.
---     Derived from TRIP_STATUS_STREAM simulator (not from raw TLC data).
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.fleet_status (
+-- 10. FLEET_STATUS — BR6: Real-time Fleet Utilization Dashboard
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.fleet_status (
     fleet_id     BIGINT,
-    zone_id      INT,
-    window_start BIGINT,
-    window_end   BIGINT,
+    route_id     INT,
+    route_no     STRING,
+    window_start BIGINT,       -- Unix epoch microseconds
+    window_end   BIGINT,       -- Unix epoch microseconds
     active_count INT,
     idle_count   INT,
-    total_trips  INT,
+    total_buses  INT,
     active_pct   DOUBLE,
     idle_pct     DOUBLE
 )
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/stream/fleet_status/'
+LOCATION 'hdfs://namenode:9000/bus/stream/fleet_status/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- INTERNAL
+-- INTERNAL / DATA QUALITY
 -- ─────────────────────────────────────────────────────────────────────────────
 
--- dq_summary — Data quality metrics written by Member C's validation script
-CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.dq_summary (
+-- 11. DQ_SUMMARY — Data quality metrics written by PipelineMetrics.persist()
+CREATE EXTERNAL TABLE IF NOT EXISTS bus_db.dq_summary (
     run_id        STRING,
-    run_timestamp BIGINT,
+    run_timestamp BIGINT,      -- Unix epoch microseconds
     table_name    STRING,
     metric        STRING,
     value         DOUBLE
 )
 STORED AS PARQUET
-LOCATION 'hdfs://namenode:9000/taxi/dq/summary/'
+LOCATION 'hdfs://namenode:9000/bus/dq/summary/'
 TBLPROPERTIES ("parquet.compression"="SNAPPY");
-
--- =============================================================================
--- Legacy one-off (chỉ khi KHÔNG muốn DROP DATABASE — bảng cũ còn FLOAT trong metastore)
--- Bỏ comment và chạy thủ công trong beeline nếu gặp PARQUET_COLUMN_DATA_TYPE_MISMATCH:
---
--- ALTER TABLE taxi_db.trip CHANGE trip_distance trip_distance DOUBLE;
--- ALTER TABLE taxi_db.trips_cleaned CHANGE trip_distance trip_distance DOUBLE;
--- ALTER TABLE taxi_db.trips_cleaned CHANGE fare_amount fare_amount DOUBLE;
--- ALTER TABLE taxi_db.trips_cleaned CHANGE tip_amount tip_amount DOUBLE;
--- ALTER TABLE taxi_db.trips_cleaned CHANGE total_amount total_amount DOUBLE;
--- ALTER TABLE taxi_db.trips_cleaned CHANGE trip_duration_min trip_duration_min DOUBLE;
--- Sau đó chạy lại create_views.hql (CREATE OR REPLACE VIEW).
--- =============================================================================

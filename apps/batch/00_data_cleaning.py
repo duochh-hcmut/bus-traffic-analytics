@@ -1,10 +1,10 @@
 """
-Week 2 - Task 3 (Member B)
-Data cleaning pipeline: handle nulls, duplicates, and outliers on the
-Parquet dataset from 02b_denormalize.py (staging layer).
+Data cleaning pipeline for HCMC Bus GPS Telemetry:
+handle nulls, duplicates, HCMC GPS bounds, and speed outliers on the
+staging Parquet dataset from 02b_denormalize.py.
 
-Outputs a *cleaned* Parquet layer at /taxi/cleaned/ with a
-detailed cleaning report printed to stdout.
+Outputs cleaned Parquet at hdfs://namenode:9000/bus/cleaned/ and registers
+partitions in bus_db.bus_waypoint_cleaned.
 
 Run:
     docker exec spark-master /opt/spark/bin/spark-submit \
@@ -12,42 +12,46 @@ Run:
         /opt/spark/apps/batch/00_data_cleaning.py
 """
 
+from __future__ import annotations
+
 import sys
 from pathlib import Path
 
-# spark-submit only adds the script dir to sys.path — `pipeline` lives under apps/
 _APPS_ROOT = Path(__file__).resolve().parent.parent
 if str(_APPS_ROOT) not in sys.path:
     sys.path.insert(0, str(_APPS_ROOT))
 
+from pyspark.sql import DataFrame, Window
 from pyspark.sql import functions as F
-from pyspark.sql import DataFrame
+
 from pipeline.pipeline_utils import get_spark, log_step, write_parquet
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-INPUT_PATH  = "hdfs://namenode:9000/taxi/staging"
-OUTPUT_PATH = "hdfs://namenode:9000/taxi/cleaned"
+INPUT_PATH = "hdfs://namenode:9000/bus/staging"
+OUTPUT_PATH = "hdfs://namenode:9000/bus/cleaned"
+DB_NAME = "bus_db"
+OUTPUT_TABLE = f"{DB_NAME}.bus_waypoint_cleaned"
 
-# Thresholds based on NYC Taxi data domain knowledge
-BOUNDS = {
-    "trip_distance":     (0.1, 200.0),   # miles; > 200 is unphysical in NYC
-    "fare_amount":       (2.5, 800.0),   # USD; < $2.50 = below minimum fare
-    "total_amount":      (2.5, 1500.0),
-    "passenger_count":   (1,   8),
-    "trip_duration_min": (1.0, 300.0),   # 1 min ≤ trip ≤ 5 hours
-    "tip_amount":        (0.0, 500.0),
-}
+# Ho Chi Minh City bounding box + physical bus speed bounds
+HCMC_LON_MIN, HCMC_LON_MAX = 106.30, 107.10
+HCMC_LAT_MIN, HCMC_LAT_MAX = 10.30, 11.20
+SPEED_MIN_KMH, SPEED_MAX_KMH = 0.0, 120.0
+EARTH_RADIUS_KM = 6371.0
 
 CRITICAL_COLS = [
-    "pickup_datetime", "dropoff_datetime",
-    "pickup_zone", "dropoff_zone",
-    "trip_distance", "fare_amount", "total_amount",
+    "waypoint_id",
+    "vehicle",
+    "route_id",
+    "route_no",
+    "ping_timestamp",
+    "longitude",
+    "latitude",
 ]
 
 
 def print_report(label: str, before: int, after: int) -> None:
     dropped = before - after
-    pct = dropped / before * 100 if before > 0 else 0
+    pct = dropped / before * 100 if before > 0 else 0.0
     print(f"  [{label}] dropped {dropped:,} rows ({pct:.2f}%)")
 
 
@@ -56,36 +60,66 @@ def remove_nulls(df: DataFrame) -> DataFrame:
 
 
 def remove_duplicates(df: DataFrame) -> DataFrame:
-    dedup_keys = ["pickup_datetime", "dropoff_datetime", "pickup_zone",
-                  "dropoff_zone", "vendor_id", "total_amount"]
-    return df.dropDuplicates(dedup_keys)
+    return df.dropDuplicates(["vehicle", "ping_timestamp"])
 
 
-def remove_outliers(df: DataFrame) -> DataFrame:
-    condition = F.lit(True)
-    for col_name, (lo, hi) in BOUNDS.items():
-        condition = condition & F.col(col_name).between(lo, hi)
-    return df.filter(condition)
-
-
-def fix_datetime_ordering(df: DataFrame) -> DataFrame:
-    """Drop rows where dropoff_datetime <= pickup_datetime."""
-    return df.filter(F.col("dropoff_datetime") > F.col("pickup_datetime"))
-
-
-def add_cleaning_flags(df: DataFrame) -> DataFrame:
-    """0/1 flags as INT — Hive 2 + Spark Parquet BOOLEAN often causes ParquetDecodingException."""
-    return df.withColumn(
-        "is_cash",
-        (F.col("payment_type") == 3).cast("int"),
-    ).withColumn(
-        "is_no_tip",
-        ((F.col("tip_amount") == 0) & (F.col("payment_type") == 1)).cast("int"),
+def filter_hcmc_bounds(df: DataFrame) -> DataFrame:
+    return df.filter(
+        F.col("longitude").between(HCMC_LON_MIN, HCMC_LON_MAX)
+        & F.col("latitude").between(HCMC_LAT_MIN, HCMC_LAT_MAX)
     )
 
 
-def main():
-    spark = get_spark("W2_B_DataCleaning")
+def enrich_speed_and_filter_outliers(df: DataFrame) -> DataFrame:
+    """
+    Raw JSON `speed` is missing in ~50% of records. When raw `speed` is null,
+    estimate speed_kmh from Haversine distance / delta-t between consecutive
+    pings of the same vehicle; otherwise keep raw `speed`. Drop physically
+    impossible speeds outside [0, 120] km/h.
+    """
+    w = Window.partitionBy("vehicle").orderBy("ping_timestamp")
+    prev_lon = F.lag("longitude").over(w)
+    prev_lat = F.lag("latitude").over(w)
+    prev_ts = F.lag("ping_timestamp").over(w)
+
+    lat1 = F.radians(prev_lat)
+    lat2 = F.radians(F.col("latitude"))
+    dlat = lat2 - lat1
+    dlon = F.radians(F.col("longitude") - prev_lon)
+
+    a = (
+        F.pow(F.sin(dlat / 2.0), 2)
+        + F.cos(lat1) * F.cos(lat2) * F.pow(F.sin(dlon / 2.0), 2)
+    )
+    dist_km = F.lit(2.0 * EARTH_RADIUS_KM) * F.asin(F.sqrt(F.least(F.lit(1.0), a)))
+    dt_hours = (F.col("ping_timestamp") - prev_ts).cast("double") / F.lit(3_600_000_000.0)
+
+    inferred_speed = (
+        F.when((prev_ts.isNotNull()) & (dt_hours > F.lit(0.0)), dist_km / dt_hours)
+        .otherwise(F.lit(0.0))
+    )
+
+    df_spd = df.withColumn(
+        "speed_kmh",
+        F.round(F.coalesce(F.col("speed").cast("double"), inferred_speed), 2).cast("double"),
+    )
+
+    return df_spd.filter(F.col("speed_kmh").between(SPEED_MIN_KMH, SPEED_MAX_KMH))
+
+
+def add_cleaning_flags(df: DataFrame) -> DataFrame:
+    """0/1 flags as INT — Hive 2 + Spark Parquet BOOLEAN can cause ParquetDecodingException."""
+    return df.withColumn(
+        "is_valid_hcmc",
+        (
+            F.col("longitude").between(HCMC_LON_MIN, HCMC_LON_MAX)
+            & F.col("latitude").between(HCMC_LAT_MIN, HCMC_LAT_MAX)
+        ).cast("int"),
+    )
+
+
+def main() -> None:
+    spark = get_spark("W2_B_BusDataCleaning")
 
     log_step("Loading denormalized Parquet from staging")
     df = spark.read.parquet(INPUT_PATH)
@@ -93,88 +127,97 @@ def main():
     print(f"  Initial record count: {initial_count:,}")
 
     # ── Step 1: Remove critical nulls ─────────────────────────────────────────
-    log_step("Step 1 – Removing rows with nulls in critical columns")
+    log_step("Step 1 - Removing rows with nulls in critical columns")
     df_no_null = remove_nulls(df)
-    print_report("null removal", initial_count, df_no_null.count())
     after_null = df_no_null.count()
+    print_report("null removal", initial_count, after_null)
 
-    # ── Step 2: Remove duplicates ──────────────────────────────────────────────
-    log_step("Step 2 – Deduplication")
+    # ── Step 2: Deduplicate vehicle + timestamp ───────────────────────────────
+    log_step("Step 2 - Deduplication (vehicle, ping_timestamp)")
     df_dedup = remove_duplicates(df_no_null)
-    print_report("dedup", after_null, df_dedup.count())
     after_dedup = df_dedup.count()
+    print_report("dedup", after_null, after_dedup)
 
-    # ── Step 3: Fix datetime ordering ─────────────────────────────────────────
-    log_step("Step 3 – Fixing invalid datetime ordering")
-    df_dt = fix_datetime_ordering(df_dedup)
-    print_report("datetime fix", after_dedup, df_dt.count())
-    after_dt = df_dt.count()
+    # ── Step 3: Filter HCMC bounding box ──────────────────────────────────────
+    log_step("Step 3 - Filtering Ho Chi Minh City GPS bounds")
+    df_geo = filter_hcmc_bounds(df_dedup)
+    after_geo = df_geo.count()
+    print_report("geo bounds", after_dedup, after_geo)
 
-    # ── Step 4: Remove outliers ────────────────────────────────────────────────
-    log_step("Step 4 – Removing outliers")
-    df_clean = remove_outliers(df_dt)
-    print_report("outlier removal", after_dt, df_clean.count())
+    # ── Step 4: Speed enrichment & outlier removal ────────────────────────────
+    log_step("Step 4 - Enriching speed_kmh & removing speed outliers")
+    df_clean = enrich_speed_and_filter_outliers(df_geo)
     after_clean = df_clean.count()
+    print_report("speed outliers", after_geo, after_clean)
 
-    # ── Step 5: Add derived flags ──────────────────────────────────────────────
-    log_step("Step 5 – Adding analytical flags")
-    df_final = add_cleaning_flags(df_clean)
+    # ── Step 5: Flags + partition columns ─────────────────────────────────────
+    log_step("Step 5 - Adding flags & partition columns (year, month)")
+    ts_col = F.timestamp_micros(F.col("ping_timestamp"))
+    df_out = (
+        add_cleaning_flags(df_clean)
+        .withColumn("year", F.year(ts_col).cast("int"))
+        .withColumn("month", F.month(ts_col).cast("int"))
+        .select(
+            F.col("waypoint_id").cast("bigint"),
+            F.col("vehicle").cast("string"),
+            F.col("route_id").cast("int"),
+            F.col("route_no").cast("string"),
+            F.col("driver").cast("string"),
+            F.col("ping_timestamp").cast("bigint"),
+            F.col("longitude").cast("double"),
+            F.col("latitude").cast("double"),
+            F.col("speed_kmh").cast("double"),
+            F.col("heading").cast("double"),
+            F.col("ignition").cast("int"),
+            F.col("aircon").cast("int"),
+            F.col("working").cast("int"),
+            F.col("door_up").cast("int"),
+            F.col("door_down").cast("int"),
+            F.col("is_valid_hcmc").cast("int"),
+            "year",
+            "month",
+        )
+    )
 
-    # ── Summary ────────────────────────────────────────────────────────────────
     total_dropped = initial_count - after_clean
+    pct_dropped = (total_dropped / initial_count * 100.0) if initial_count > 0 else 0.0
     print("\n  === Cleaning Summary ===")
     print(f"  Input  : {initial_count:,}")
     print(f"  Output : {after_clean:,}")
-    print(f"  Dropped: {total_dropped:,} ({total_dropped/initial_count*100:.2f}%)")
+    print(f"  Dropped: {total_dropped:,} ({pct_dropped:.2f}%)")
 
-    # ── Write output ───────────────────────────────────────────────────────────
-    # Ensure partition columns exist for Parquet partitioning.
-    # (Some upstream pipelines may not include year/month in the staging schema.)
-    log_step("Deriving partition columns (year, month) from pickup_datetime")
-    df_with_parts = (
-        df_final
-        .withColumn("year", F.year(F.col("pickup_datetime")).cast("int"))
-        .withColumn("month", F.month(F.col("pickup_datetime")).cast("int"))
-    )
-
-    # Hive table stores pickup/dropoff as BIGINT (epoch µs) for Hive 2 compatibility.
-    log_step("Converting timestamps to Unix microseconds (Hive BIGINT alignment)")
-    df_out = (
-        df_with_parts
-        .withColumn("pickup_datetime", F.unix_micros(F.col("pickup_datetime")))
-        .withColumn("dropoff_datetime", F.unix_micros(F.col("dropoff_datetime")))
-    )
     log_step(f"Writing cleaned data to {OUTPUT_PATH}")
-    # Spark will write year/month as directory partitions (not inside Parquet files).
     write_parquet(df_out, OUTPUT_PATH, partition_by=["year", "month"])
 
     log_step("Refreshing Hive partitions")
-    spark.sql("CREATE DATABASE IF NOT EXISTS taxi_db")
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS {DB_NAME}")
     spark.sql(
         f"""
-        CREATE EXTERNAL TABLE IF NOT EXISTS taxi_db.trips_cleaned (
-            trip_id BIGINT,
-            vendor_id INT,
-            pickup_datetime BIGINT,
-            dropoff_datetime BIGINT,
-            passenger_count INT,
-            trip_distance DOUBLE,
-            pickup_zone INT,
-            dropoff_zone INT,
-            fare_amount DOUBLE,
-            tip_amount DOUBLE,
-            total_amount DOUBLE,
-            payment_type INT,
-            trip_duration_min DOUBLE,
-            is_cash INT,
-            is_no_tip INT
+        CREATE EXTERNAL TABLE IF NOT EXISTS {OUTPUT_TABLE} (
+            waypoint_id    BIGINT,
+            vehicle        STRING,
+            route_id       INT,
+            route_no       STRING,
+            driver         STRING,
+            ping_timestamp BIGINT,
+            longitude      DOUBLE,
+            latitude       DOUBLE,
+            speed_kmh      DOUBLE,
+            heading        DOUBLE,
+            ignition       INT,
+            aircon         INT,
+            working        INT,
+            door_up        INT,
+            door_down      INT,
+            is_valid_hcmc  INT
         )
         PARTITIONED BY (year INT, month INT)
         STORED AS PARQUET
         LOCATION '{OUTPUT_PATH}'
+        TBLPROPERTIES ("parquet.compression"="SNAPPY")
         """
     )
-    spark.sql("MSCK REPAIR TABLE taxi_db.trips_cleaned")
+    spark.sql(f"MSCK REPAIR TABLE {OUTPUT_TABLE}")
 
     print("[00_data_cleaning] Done.")
     spark.stop()

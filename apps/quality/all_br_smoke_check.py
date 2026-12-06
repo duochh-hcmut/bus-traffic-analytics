@@ -1,16 +1,13 @@
 """
-All-in-one smoke check runner for BR1..BR6 outputs.
+All-in-one smoke check runner for BR1..BR6 outputs (bus_db).
 
 Run:
     docker exec spark-master /opt/spark/bin/spark-submit \
         --master spark://spark-master:7077 \
         /opt/spark/apps/quality/all_br_smoke_check.py
-
-Notes:
-  - This is a lightweight correctness/sanity suite, not a unit-test framework.
-  - For streaming BR4/BR5/BR6, empty outputs are allowed (stream may not have run yet),
-    but schema checks will still be validated.
 """
+
+from __future__ import annotations
 
 import sys
 from pathlib import Path
@@ -39,7 +36,7 @@ def _require_cols(df: DataFrame, cols: list[str], label: str) -> None:
 
 
 def check_br1(spark) -> None:
-    table = "taxi_db.demand_heatmap"
+    table = "bus_db.demand_heatmap"
     metrics = PipelineMetrics(table_name="br1_demand_heatmap_smoke")
 
     log_step(f"[BR1] Reading Hive table: {table}")
@@ -48,11 +45,12 @@ def check_br1(spark) -> None:
 
     required = [
         "heatmap_id",
-        "zone_id",
+        "route_id",
+        "route_no",
         "hour_slot",
-        "trip_count",
+        "ping_count",
+        "unique_buses",
         "demand_density",
-        "borough",
         "period_date",
     ]
     _require_cols(df, required, "BR1")
@@ -65,24 +63,24 @@ def check_br1(spark) -> None:
     metrics.record("bad_hour_slot_rows", bad_hour)
 
     dup_keys = (
-        df.groupBy("zone_id", "period_date", "hour_slot")
+        df.groupBy("route_id", "route_no", "period_date", "hour_slot")
         .count()
         .filter(F.col("count") > 1)
         .count()
     )
     metrics.record("duplicate_key_groups", dup_keys)
 
-    bad_trips = df.filter(F.col("trip_count") <= 0).count()
-    metrics.record("bad_trip_count_rows", bad_trips)
+    bad_pings = df.filter(F.col("ping_count") <= 0).count()
+    metrics.record("bad_ping_count_rows", bad_pings)
 
     metrics.print_summary()
     _assert(bad_hour == 0, "[BR1] Found hour_slot outside [0, 23].")
-    _assert(dup_keys == 0, "[BR1] Duplicate (zone_id, period_date, hour_slot) groups found.")
-    _assert(bad_trips == 0, "[BR1] Found trip_count <= 0.")
+    _assert(dup_keys == 0, "[BR1] Duplicate (route_id, route_no, period_date, hour_slot) groups found.")
+    _assert(bad_pings == 0, "[BR1] Found ping_count <= 0.")
 
 
 def main() -> None:
-    spark = get_spark("Smoke_All_BR1_BR6")
+    spark = get_spark("Smoke_All_Bus_BR1_BR6")
 
     log_step("Running BR1 smoke")
     check_br1(spark)
@@ -108,4 +106,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

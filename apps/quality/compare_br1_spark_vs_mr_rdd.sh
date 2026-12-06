@@ -11,6 +11,10 @@
 
 set -euo pipefail
 
+# Prevent Git Bash (MSYS2 on Windows) from converting container/HDFS POSIX paths
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL="*"
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
@@ -40,4 +44,4 @@ t1=$(date +%s)
 echo "  wall_seconds=$((t1 - t0))"
 echo ""
 echo "Compare the two wall_seconds lines above for your report."
-echo "MR output: hdfs://namenode:9000/taxi/batch/demand_heatmap_mr_rdd  Hive: taxi_db.demand_heatmap_mr_rdd"
+echo "MR output: hdfs://namenode:9000/bus/batch/demand_heatmap_mr_rdd  Hive: bus_db.demand_heatmap_mr_rdd"

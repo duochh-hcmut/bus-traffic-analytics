@@ -12,9 +12,8 @@ from apps.web_demo.ui_common import (
     render_project_header,
 )
 
-
-REQ_TITLE = "Br2 - Zone Revenue"
-REQ_SUBTITLE = "Daily revenue by pickup zone (date filter); top zones by revenue."
+REQ_TITLE = "Br2 - Route Operations"
+REQ_SUBTITLE = "Daily bus route distance, fleet activity, and operational efficiency (bus_db.route_operations)."
 
 
 def main() -> None:
@@ -24,7 +23,7 @@ def main() -> None:
     st.caption(REQ_SUBTITLE)
 
     ctx = get_context()
-    fqn = f"{ctx.hive_db}.zone_revenue"
+    fqn = f"{ctx.hive_db}.route_operations"
 
     try:
         all_dates = cached_read_sql(
@@ -42,7 +41,7 @@ def main() -> None:
     with st.container():
         c1, c2, c3 = st.columns([1, 1, 2])
         with c1:
-            top_n = st.slider("Top zones", min_value=5, max_value=50, value=20, step=1)
+            top_n = st.slider("Top routes", min_value=5, max_value=50, value=20, step=1)
         with c2:
             date_limit = st.slider("Recent dates", min_value=7, max_value=120, value=30, step=1)
         with c3:
@@ -59,7 +58,8 @@ def main() -> None:
             f"""
             SELECT
               COUNT(1) AS n,
-              SUM(CAST(total_revenue AS DOUBLE)) AS total_revenue
+              SUM(CAST(total_distance_km AS DOUBLE)) AS total_km,
+              SUM(CAST(total_pings AS BIGINT)) AS total_pings
             FROM {fqn}
             WHERE {where}
             """
@@ -71,38 +71,32 @@ def main() -> None:
 
     k1, k2, k3 = st.columns(3)
     k1.metric("Rows", f"{int(summary['n']):,}")
-    k2.metric("Total revenue", f"{float(summary['total_revenue'] or 0.0):,.2f}")
-    k3.metric("period_date", selected_date)
+    k2.metric("Total distance (km)", f"{float(summary['total_km'] or 0.0):,.1f}")
+    k3.metric("Total pings", f"{int(summary['total_pings'] or 0):,}")
 
     st.subheader("Chart")
     try:
-        tz = f"{ctx.hive_db}.taxi_zone"
         top = cached_read_sql(
             f"""
             SELECT
-              CAST(z.zone_id AS INT) AS zone_id,
-              CONCAT(
-                COALESCE(MAX(t.zone_name), CAST(z.zone_id AS STRING)),
-                ' (',
-                COALESCE(MAX(t.borough), '?'),
-                ')'
-              ) AS zone_label,
-              SUM(CAST(z.total_revenue AS DOUBLE)) AS revenue
-            FROM {fqn} z
-            LEFT JOIN {tz} t ON z.zone_id = t.zone_id
+              route_no,
+              SUM(CAST(total_distance_km AS DOUBLE)) AS total_distance_km,
+              AVG(CAST(avg_speed_kmh AS DOUBLE)) AS avg_speed_kmh
+            FROM {fqn}
             WHERE {where}
-            GROUP BY z.zone_id
-            ORDER BY revenue DESC
+            GROUP BY route_no
+            ORDER BY total_distance_km DESC
             LIMIT {int(top_n)}
             """
         )
         fig = px.bar(
             top,
-            x="zone_label",
-            y="revenue",
-            labels={"zone_label": "zone", "revenue": "revenue"},
+            x="route_no",
+            y="total_distance_km",
+            hover_data=["avg_speed_kmh"],
+            labels={"route_no": "route", "total_distance_km": "distance (km)"},
         )
-        fig.update_layout(xaxis_tickangle=-45, height=480, margin=dict(b=140))
+        fig.update_layout(xaxis_tickangle=-45, height=480, margin=dict(b=120))
         st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
         st.info("Could not render chart (missing columns or SQL error).")

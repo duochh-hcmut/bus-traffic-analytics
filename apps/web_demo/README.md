@@ -5,7 +5,7 @@ Web app demo chạy **trên host local** và kết nối tới **Hive Metastore/
 ## Prerequisites
 
 - `docker compose up -d`
-- Đã init schema / tạo `taxi_db` (theo `README.md` ở repo root, thường chạy `ddl/init_schema.sh`)
+- Đã init schema / tạo `bus_db` (theo `README.md` ở repo root, thường chạy `ddl/init_schema.sh`)
 
 ## Cài dependencies (host)
 
@@ -24,7 +24,7 @@ Mặc định app dùng Spark local (`local[*]`) và trỏ metastore/HDFS qua po
 Bạn có thể override bằng env vars:
 
 ```bash
-export HIVE_DATABASE=taxi_db
+export HIVE_DATABASE=bus_db
 export SPARK_MASTER="local[*]"
 export HIVE_METASTORE_URIS="thrift://localhost:9083"
 export SPARK_SQL_WAREHOUSE_DIR="hdfs://localhost:9000/user/hive/warehouse"

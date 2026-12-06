@@ -1,59 +1,47 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Week 2 - Member C
-# Compute average driver income from cleaned trips
-# Output table: taxi_db.driver_salary_avg
+# Prevent Git Bash (MSYS2 on Windows) from converting container/HDFS POSIX paths
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL="*"
+
+# Compute per-driver operational telemetry summary from cleaned bus waypoints
+# Output table: bus_db.driver_activity_summary
 #
 # Run:
-#   bash apps/quality/driver_salary_avg.sh
+#   bash apps/quality/driver_avg_salary.sh
 
-SPARK_CONTAINER="spark-master"
+SPARK_CONTAINER="${SPARK_MASTER:-spark-master}"
 
-echo "[driver_salary_avg] Starting..."
+echo "[driver_activity_summary] Starting..."
 
 docker exec "${SPARK_CONTAINER}" /opt/spark/bin/spark-sql <<'SQL'
-CREATE DATABASE IF NOT EXISTS taxi_db;
+CREATE DATABASE IF NOT EXISTS bus_db;
 
--- Drop old table if re-run
-DROP TABLE IF EXISTS taxi_db.driver_salary_avg;
+DROP TABLE IF EXISTS bus_db.driver_activity_summary;
 
--- Assumption:
--- estimated_income = fare_amount + tip_amount + tolls_amount + improvement_surcharge - mta_tax
--- You can change formula if your team uses another business rule.
-CREATE TABLE taxi_db.driver_salary_avg
+CREATE TABLE bus_db.driver_activity_summary
 USING PARQUET
 PARTITIONED BY (year, month)
 AS
 SELECT
-    CAST(vendor_id AS STRING) AS vendor_id,
-    COUNT(*) AS trip_count,
-    ROUND(AVG(
-        COALESCE(fare_amount, 0.0)
-      + COALESCE(tip_amount, 0.0)
-      + COALESCE(tolls_amount, 0.0)
-      + COALESCE(improvement_surcharge, 0.0)
-      - COALESCE(mta_tax, 0.0)
-    ), 2) AS avg_income_per_trip,
-    ROUND(SUM(
-        COALESCE(fare_amount, 0.0)
-      + COALESCE(tip_amount, 0.0)
-      + COALESCE(tolls_amount, 0.0)
-      + COALESCE(improvement_surcharge, 0.0)
-      - COALESCE(mta_tax, 0.0)
-    ), 2) AS total_income,
+    driver,
+    COUNT(*) AS total_pings,
+    COUNT(DISTINCT vehicle) AS vehicles_driven,
+    COUNT(DISTINCT route_no) AS routes_served,
+    ROUND(AVG(speed_kmh), 2) AS avg_speed_kmh,
+    SUM(COALESCE(door_up, 0) + COALESCE(door_down, 0)) AS total_door_events,
     year,
     month
-FROM taxi_db.trips_cleaned
+FROM bus_db.bus_waypoint_cleaned
 WHERE
-    vendor_id IS NOT NULL
-GROUP BY vendor_id, year, month;
+    driver IS NOT NULL AND driver != ''
+GROUP BY driver, year, month;
 
--- Quick preview
-SELECT * 
-FROM taxi_db.driver_salary_avg
-ORDER BY year, month, vendor_id
+SELECT *
+FROM bus_db.driver_activity_summary
+ORDER BY year, month, total_pings DESC
 LIMIT 30;
 SQL
 
-echo "[driver_salary_avg] Done."
+echo "[driver_activity_summary] Done."

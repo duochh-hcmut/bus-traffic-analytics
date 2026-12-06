@@ -1,18 +1,16 @@
 """
-BR6 — Fleet utilization (Spark Structured Streaming).
+BR6 — Real-time Bus Fleet Utilization (Spark Structured Streaming).
 
-Canonical schema: `ddl/create_tables.hql` → `taxi_db.fleet_status`.
+Canonical schema (`ddl/create_tables.hql` -> `bus_db.fleet_status`):
+  fleet_id, route_id, route_no, window_start, window_end, active_count,
+  idle_count, total_buses, active_pct, idle_pct
 
-Input: JSON lines under hdfs://namenode:9000/taxi/stream/br6_incoming
-(trip status simulator — not raw TLC). Each line:
-  {"zone_id": 161, "event_timestamp": "2025-01-15T14:30:00", "status": "active"|"idle"}
-
-Tumbling 1-minute windows per zone; watermark 10 minutes. Rows with unknown
-status (after lower/trim) are dropped.
+Input: Kafka topic `bus.br6.fleet_status` (from simulator).
+Tumbling 1-minute windows per route; watermark 10 minutes.
 
 Run:
-    docker exec spark-master /opt/spark/bin/spark-submit \\
-        --master spark://spark-master:7077 \\
+    docker exec spark-master /opt/spark/bin/spark-submit \
+        --master spark://spark-master:7077 \
         /opt/spark/apps/streaming/br6_fleet_utilization.py
 """
 
@@ -32,14 +30,14 @@ from pyspark.sql.types import IntegerType, StringType, StructField, StructType, 
 
 from pipeline.pipeline_utils import get_spark, log_step  # noqa: E402
 
-DB = "taxi_db"
+DB = "bus_db"
 OUTPUT_TABLE = f"{DB}.fleet_status"
 
-OUTPUT_PATH = "hdfs://namenode:9000/taxi/stream/fleet_status"
-CHECKPOINT_PATH = "hdfs://namenode:9000/taxi/checkpoints/br6"
+OUTPUT_PATH = "hdfs://namenode:9000/bus/stream/fleet_status"
+CHECKPOINT_PATH = "hdfs://namenode:9000/bus/checkpoints/br6"
 
 KAFKA_BOOTSTRAP = "kafka:9092"
-KAFKA_TOPIC = "taxi.br6.fleet_status"
+KAFKA_TOPIC = "bus.br6.fleet_status"
 KAFKA_STARTING_OFFSETS = os.environ.get("KAFKA_STARTING_OFFSETS", "earliest")
 
 WINDOW_DURATION = "1 minute"
@@ -47,7 +45,9 @@ WATERMARK_DELAY = "10 minutes"
 
 EVENT_SCHEMA = StructType(
     [
-        StructField("zone_id", IntegerType(), True),
+        StructField("route_id", IntegerType(), True),
+        StructField("route_no", StringType(), True),
+        StructField("vehicle", StringType(), True),
         StructField("event_timestamp", TimestampType(), True),
         StructField("status", StringType(), True),
     ]
@@ -58,12 +58,15 @@ def normalize_events(df: DataFrame) -> DataFrame:
     st = F.lower(F.trim(F.col("status")))
     return (
         df.select(
-            F.col("zone_id").cast("int").alias("zone_id"),
+            F.col("route_id").cast("int").alias("route_id"),
+            F.col("route_no").cast("string").alias("route_no"),
+            F.col("vehicle").cast("string").alias("vehicle"),
             F.col("event_timestamp").cast("timestamp").alias("event_timestamp"),
             st.alias("status"),
         )
         .filter(
-            F.col("zone_id").isNotNull()
+            F.col("route_id").isNotNull()
+            & F.col("route_no").isNotNull()
             & F.col("event_timestamp").isNotNull()
             & F.col("status").isin(F.lit("active"), F.lit("idle"))
         )
@@ -73,7 +76,11 @@ def normalize_events(df: DataFrame) -> DataFrame:
 def compute_fleet_status(df: DataFrame) -> DataFrame:
     agg = (
         df.withWatermark("event_timestamp", WATERMARK_DELAY)
-        .groupBy(F.window("event_timestamp", WINDOW_DURATION).alias("w"), F.col("zone_id"))
+        .groupBy(
+            F.window("event_timestamp", WINDOW_DURATION).alias("w"),
+            F.col("route_id"),
+            F.col("route_no"),
+        )
         .agg(
             F.sum(F.when(F.col("status") == F.lit("active"), 1).otherwise(0))
             .cast("int")
@@ -84,15 +91,15 @@ def compute_fleet_status(df: DataFrame) -> DataFrame:
         )
     )
 
-    agg = agg.withColumn("total_trips", F.col("active_count") + F.col("idle_count"))
+    agg = agg.withColumn("total_buses", F.col("active_count") + F.col("idle_count"))
 
     active_pct = (
-        F.when(F.col("total_trips") > 0, F.col("active_count").cast("double") / F.col("total_trips"))
+        F.when(F.col("total_buses") > 0, F.col("active_count").cast("double") / F.col("total_buses"))
         .otherwise(F.lit(0.0))
         .cast("double")
     )
     idle_pct = (
-        F.when(F.col("total_trips") > 0, F.col("idle_count").cast("double") / F.col("total_trips"))
+        F.when(F.col("total_buses") > 0, F.col("idle_count").cast("double") / F.col("total_buses"))
         .otherwise(F.lit(0.0))
         .cast("double")
     )
@@ -105,15 +112,16 @@ def compute_fleet_status(df: DataFrame) -> DataFrame:
         .withColumn("idle_pct", idle_pct)
         .withColumn("window_start", window_start_us)
         .withColumn("window_end", window_end_us)
-        .withColumn("fleet_id", F.xxhash64("zone_id", "window_start", "window_end").cast("bigint"))
+        .withColumn("fleet_id", F.xxhash64("route_id", "route_no", "window_start", "window_end").cast("bigint"))
         .select(
             "fleet_id",
-            "zone_id",
+            "route_id",
+            "route_no",
             "window_start",
             "window_end",
             "active_count",
             "idle_count",
-            "total_trips",
+            "total_buses",
             "active_pct",
             "idle_pct",
         )
@@ -125,15 +133,16 @@ def ensure_hive_table(spark) -> None:
     spark.sql(
         f"""
         CREATE EXTERNAL TABLE IF NOT EXISTS {OUTPUT_TABLE} (
-            fleet_id BIGINT,
-            zone_id INT,
+            fleet_id     BIGINT,
+            route_id     INT,
+            route_no     STRING,
             window_start BIGINT,
-            window_end BIGINT,
+            window_end   BIGINT,
             active_count INT,
-            idle_count INT,
-            total_trips INT,
-            active_pct DOUBLE,
-            idle_pct DOUBLE
+            idle_count   INT,
+            total_buses  INT,
+            active_pct   DOUBLE,
+            idle_pct     DOUBLE
         )
         STORED AS PARQUET
         LOCATION '{OUTPUT_PATH}'
@@ -143,7 +152,7 @@ def ensure_hive_table(spark) -> None:
 
 
 def main() -> None:
-    spark = get_spark("W5_BR6_FleetUtilization")
+    spark = get_spark("W5_BR6_BusFleetUtilization")
 
     log_step(f"Reading fleet status stream (Kafka): {KAFKA_TOPIC} @ {KAFKA_BOOTSTRAP}")
     kafka_stream = (
@@ -161,7 +170,7 @@ def main() -> None:
     log_step("Normalizing events (active | idle only)")
     events = normalize_events(raw_stream)
 
-    log_step("Computing 1-minute windowed utilization per zone")
+    log_step("Computing 1-minute windowed utilization per route")
     fleet_df = compute_fleet_status(events)
 
     log_step("Ensuring Hive external table exists")

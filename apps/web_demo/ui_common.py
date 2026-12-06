@@ -20,7 +20,7 @@ def configure_demo_page() -> None:
     under pages/). Sets wide layout and caps main block width for clearer charts.
     """
     st.set_page_config(
-        page_title="Ride-sharing Analytics Demo",
+        page_title="HCMC Bus Traffic Analytics Demo",
         layout="wide",
         initial_sidebar_state="expanded",
     )
@@ -54,13 +54,13 @@ class WebDemoContext:
 
 
 def render_project_header() -> None:
-    st.markdown("#### Ride-sharing / Traffic Analytics — Web Demo")
+    st.markdown("#### HCMC Bus Telemetry & Traffic Analytics — Web Demo")
     st.caption("Streamlit + PySpark (local) + Hive metastore + HDFS (Docker Compose)")
     st.divider()
 
 
 def get_context() -> WebDemoContext:
-    hive_db = os.getenv("HIVE_DATABASE", "taxi_db")
+    hive_db = os.getenv("HIVE_DATABASE", "bus_db")
     max_preview_rows = safe_int_env("HIVE_QUERY_MAX_ROWS", 2000)
     jdbc = HiveJdbcConfig.from_env()
     return WebDemoContext(hive_db=hive_db, max_preview_rows=max_preview_rows, jdbc=jdbc)
@@ -137,7 +137,7 @@ def safe_int_env(name: str, default: int) -> int:
 
 
 # Streaming sinks are rewritten under HDFS; Spark can keep a stale file index until refresh.
-_STREAM_TABLE_SUFFIXES = ("trip_event", "surge_zone", "fleet_status")
+_STREAM_TABLE_SUFFIXES = ("bus_event", "route_headway", "fleet_status")
 
 
 def _sql_refs_streaming_table(sql: str) -> bool:
@@ -146,7 +146,7 @@ def _sql_refs_streaming_table(sql: str) -> bool:
 
 
 def _refresh_streaming_hive_tables(spark) -> None:
-    db = os.getenv("HIVE_DATABASE", "taxi_db")
+    db = os.getenv("HIVE_DATABASE", "bus_db")
     for suffix in _STREAM_TABLE_SUFFIXES:
         try:
             spark.catalog.refreshTable(f"{db}.{suffix}")

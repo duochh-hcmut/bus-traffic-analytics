@@ -15,9 +15,8 @@ from apps.web_demo.ui_common import (
     sql_streaming_recent_star,
 )
 
-
-REQ_TITLE = "Br5 - Surge Zone"
-REQ_SUBTITLE = "Surge pricing over recent windows; filter triggered rows; top zones by demand/supply ratio."
+REQ_TITLE = "Br5 - Route Headway & Bunching"
+REQ_SUBTITLE = "Real-time bus headway & bunching alerts over 5-minute windows (bus_db.route_headway)."
 
 
 def main() -> None:
@@ -27,7 +26,7 @@ def main() -> None:
     st.caption(REQ_SUBTITLE)
 
     ctx = get_context()
-    fqn = f"{ctx.hive_db}.surge_zone"
+    fqn = f"{ctx.hive_db}.route_headway"
 
     with st.sidebar:
         auto_refresh = st.toggle("Auto-refresh", value=False, help=f"Reload every {CACHE_TTL_STREAM}s")
@@ -38,21 +37,19 @@ def main() -> None:
         with c1:
             recent_n = st.slider("Recent windows", min_value=500, max_value=20000, value=5000, step=500)
         with c2:
-            only_triggered = st.checkbox("Only triggered", value=True)
+            only_bunched = st.checkbox("Only bunching alerts", value=False)
         with c3:
-            top_n = st.slider("Top zones", min_value=5, max_value=50, value=20, step=1)
+            top_n = st.slider("Top routes", min_value=5, max_value=50, value=20, step=1)
 
     st.divider()
-    trig_filter = "1=1"
-    if only_triggered:
-        trig_filter = "trigger_flag = true"
+    bunch_filter = "bunching_flag = 1" if only_bunched else "1=1"
 
     try:
         recent = cached_read_sql_stream(
             sql_streaming_recent_star(
                 fqn=fqn,
                 ts_col="window_end",
-                where_sql=trig_filter,
+                where_sql=bunch_filter,
                 limit_n=int(recent_n),
             )
         )
@@ -64,51 +61,45 @@ def main() -> None:
     k1, k2, k3 = st.columns(3)
     k1.metric("Recent rows", f"{len(recent):,}")
     try:
-        trig = int(recent["trigger_flag"].astype(bool).sum()) if "trigger_flag" in recent.columns else 0
-        k2.metric("Triggered (recent)", f"{trig:,}")
+        bunched = int((recent["bunching_flag"].astype(int) == 1).sum()) if "bunching_flag" in recent.columns else 0
+        k2.metric("Bunching alerts (recent)", f"{bunched:,}")
     except Exception:
-        k2.metric("Triggered (recent)", "N/A")
+        k2.metric("Bunching alerts (recent)", "N/A")
     try:
-        mx = float(recent["demand_supply_ratio"].max()) if "demand_supply_ratio" in recent.columns else 0.0
-        k3.metric("Max ratio (recent)", f"{mx:.2f}")
+        avg_hw = float(recent["avg_headway_min"].mean()) if "avg_headway_min" in recent.columns and len(recent) > 0 else 0.0
+        k3.metric("Avg headway (min)", f"{avg_hw:.2f}")
     except Exception:
-        k3.metric("Max ratio (recent)", "N/A")
+        k3.metric("Avg headway (min)", "N/A")
 
     st.subheader("Chart")
     try:
-        tz = f"{ctx.hive_db}.taxi_zone"
         sub_sql = sql_streaming_recent_projection(
             fqn=fqn,
             ts_col="window_end",
-            where_sql=trig_filter,
+            where_sql=bunch_filter,
             limit_n=int(recent_n),
-            projection_sql="zone_id, demand_supply_ratio, window_end",
+            projection_sql="route_no, active_buses, avg_speed_kmh",
         )
         top = cached_read_sql_stream(
             f"""
             SELECT
-              CAST(sub.zone_id AS INT) AS zone_id,
-              CONCAT(
-                COALESCE(MAX(t.zone_name), CAST(sub.zone_id AS STRING)),
-                ' (',
-                COALESCE(MAX(t.borough), '?'),
-                ')'
-              ) AS zone_label,
-              MAX(CAST(sub.demand_supply_ratio AS DOUBLE)) AS max_ratio
+              route_no,
+              MAX(CAST(active_buses AS INT)) AS max_active_buses,
+              ROUND(AVG(CAST(avg_speed_kmh AS DOUBLE)), 2) AS avg_speed_kmh
             FROM ({sub_sql}) sub
-            LEFT JOIN {tz} t ON sub.zone_id = t.zone_id
-            GROUP BY sub.zone_id
-            ORDER BY max_ratio DESC
+            GROUP BY route_no
+            ORDER BY max_active_buses DESC
             LIMIT {int(top_n)}
             """
         )
         fig = px.bar(
             top,
-            x="zone_label",
-            y="max_ratio",
-            labels={"zone_label": "zone", "max_ratio": "max ratio"},
+            x="route_no",
+            y="max_active_buses",
+            hover_data=["avg_speed_kmh"],
+            labels={"route_no": "route", "max_active_buses": "peak active buses"},
         )
-        fig.update_layout(xaxis_tickangle=-45, height=480, margin=dict(b=140))
+        fig.update_layout(xaxis_tickangle=-45, height=480, margin=dict(b=120))
         st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
         st.info("Could not render chart (missing columns or SQL error).")

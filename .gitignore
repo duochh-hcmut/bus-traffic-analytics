@@ -219,5 +219,8 @@ data/raw/*.csv
 data/raw/*.parquet
 data/streaming-data/*.csv
 data/streaming-data/*.parquet
-data/archive/
+data/archive/*.csv
+data/archive/*.json
+data/archive/part1/*.json
+data/archive/part2/*.json
 prompt.txt

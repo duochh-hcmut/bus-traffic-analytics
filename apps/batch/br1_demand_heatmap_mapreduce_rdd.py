@@ -1,38 +1,29 @@
 """
 BR1 alternative — MapReduce-style aggregation on Spark (RDD shuffle).
 
-Same business outcome as `br1_demand_heatmap.py` (zone × date × hour demand),
-but the heavy aggregation is expressed as:
+Same business outcome as `br1_demand_heatmap.py` (route x date x hour ping
+density), expressed using RDD reduceByKey over ((route_id, route_no, period_date,
+hour_slot), (ping_count, vehicle_set/distinct)) — here we deduplicate (route,
+date, hour, vehicle) or aggregate pings + unique vehicles via RDD reduceByKey
+without DataFrame groupBy.
 
-  map:    each bucket → (composite_key, trip_count)
-  reduce: reduceByKey(sum)  (shuffle + reduce, like MapReduce combiner/reducer)
+Output is written to `hdfs://namenode:9000/bus/batch/demand_heatmap_mr_rdd`
+and registered as `bus_db.demand_heatmap_mr_rdd`.
 
-Aggregation is done only via RDD **reduceByKey** (shuffle), not via
-`aggregate_demand()` / DataFrame `groupBy` — otherwise you would measure
-Spark twice and any wall-clock “win” for MR would mostly be noise / cache effects.
-
-After the shuffle, density + borough + Hive registration reuse the DataFrame
-helpers from the canonical BR1 job for identical mart schema.
-
-Run (same as other batch jobs):
-    docker exec spark-master /opt/spark/bin/spark-submit \\
-        --master spark://spark-master:7077 \\
+Run:
+    docker exec spark-master /opt/spark/bin/spark-submit \
+        --master spark://spark-master:7077 \
         /opt/spark/apps/batch/br1_demand_heatmap_mapreduce_rdd.py
-
-Output is written to a *separate* HDFS path / Hive table so it does not
-overwrite `demand_heatmap` used by the web demo.
 """
-
-# pylint: disable=import-error
 
 from __future__ import annotations
 
-import operator
 import sys
 import time
 from pathlib import Path
 
 from pyspark.sql import functions as F
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
 _APPS_ROOT = Path(__file__).resolve().parent.parent
 _BATCH_DIR = Path(__file__).resolve().parent
@@ -41,11 +32,10 @@ for _p in (_APPS_ROOT, _BATCH_DIR):
         sys.path.insert(0, str(_p))
 
 import br1_demand_heatmap as br1  # noqa: E402
-
 from pipeline.pipeline_utils import get_spark, log_step, write_parquet  # noqa: E402
 
 DB_NAME = br1.DB_NAME
-OUTPUT_PATH = "hdfs://namenode:9000/taxi/batch/demand_heatmap_mr_rdd"
+OUTPUT_PATH = "hdfs://namenode:9000/bus/batch/demand_heatmap_mr_rdd"
 OUTPUT_TABLE = f"{DB_NAME}.demand_heatmap_mr_rdd"
 
 
@@ -54,72 +44,76 @@ def _refresh_hive_table(spark) -> None:
     spark.sql(
         f"""
         CREATE EXTERNAL TABLE IF NOT EXISTS {OUTPUT_TABLE} (
-            heatmap_id BIGINT,
-            zone_id INT,
-            hour_slot INT,
-            trip_count INT,
-            demand_density FLOAT,
-            borough STRING
+            heatmap_id     BIGINT,
+            route_id       INT,
+            route_no       STRING,
+            hour_slot      INT,
+            ping_count     INT,
+            unique_buses   INT,
+            demand_density DOUBLE
         )
-        PARTITIONED BY (period_date DATE)
+        PARTITIONED BY (period_date STRING)
         STORED AS PARQUET
         LOCATION '{OUTPUT_PATH}'
+        TBLPROPERTIES ("parquet.compression"="SNAPPY")
         """
     )
     spark.sql(f"MSCK REPAIR TABLE {OUTPUT_TABLE}")
 
 
+def _merge_bucket(a: tuple[int, set[str]], b: tuple[int, set[str]]) -> tuple[int, set[str]]:
+    return (a[0] + b[0], a[1] | b[1])
+
+
 def main() -> None:
     t0 = time.perf_counter()
-    spark = get_spark("W3_B_BR1_DemandHeatmap_MR_RDD")
+    spark = get_spark("W3_B_BR1_BusDemandHeatmap_MR_RDD")
 
-    df_trips_raw = br1._read_trips(spark)  # pylint: disable=protected-access
-    df_zone = br1._read_zones(spark)  # pylint: disable=protected-access
+    df_raw = br1._read_waypoints(spark)  # pylint: disable=protected-access
+    log_step("Normalizing waypoints (same rules as DataFrame BR1)")
+    df_wp = br1.normalize_waypoint_columns(df_raw)
 
-    log_step("Normalize trips (same rules as DataFrame BR1)")
-    df_trips = br1.normalize_trip_columns(df_trips_raw)
-
-    log_step("MapReduce-style: map → reduceByKey(sum) only (no DataFrame groupBy)")
-    if br1._has_cols(  # pylint: disable=protected-access
-        df_trips,
-        ["zone_id", "borough", "period_date", "hour_slot", "trip_count"],
-    ):
-        pair_rdd = (
-            df_trips.select(
-                F.col("zone_id").cast("int"),
-                F.col("period_date").cast("string"),
-                F.col("hour_slot").cast("int"),
-                F.col("trip_count").cast("int"),
-            )
-            .rdd.map(lambda r: ((r[0], r[1], r[2]), int(r[3])))
+    log_step("MapReduce-style: map -> reduceByKey (pings + unique vehicles)")
+    projected = (
+        df_wp.select(
+            F.col("route_id").cast("int"),
+            F.col("route_no").cast("string"),
+            F.date_format("ping_ts", "yyyy-MM-dd").alias("period_date"),
+            F.hour("ping_ts").cast("int").alias("hour_slot"),
+            F.col("vehicle").cast("string"),
         )
-    else:
-        projected = (
-            df_trips.select(
-                F.col("zone_id").cast("int"),
-                F.to_date("pickup_ts").alias("period_date"),
-                F.hour("pickup_ts").cast("int").alias("hour_slot"),
-            )
-            .filter(F.col("hour_slot").between(0, 23))
-        )
-        pair_rdd = projected.rdd.map(
-            lambda r: ((r[0], str(r[1]), int(r[2])), 1)
-        )
+        .filter(F.col("hour_slot").between(0, 23))
+    )
 
-    counts_rdd = pair_rdd.reduceByKey(operator.add)
+    # First aggregate per (route_id, route_no, period_date, hour_slot, vehicle)
+    # so sets stay small during reduceByKey.
+    veh_rdd = (
+        projected.rdd
+        .map(lambda r: ((int(r[0]), str(r[1]), str(r[2]), int(r[3]), str(r[4])), 1))
+        .reduceByKey(lambda x, y: x + y)
+    )
+
+    counts_rdd = (
+        veh_rdd.map(lambda kv: ((kv[0][0], kv[0][1], kv[0][2], kv[0][3]), (kv[1], 1)))
+        .reduceByKey(lambda a, b: (a[0] + b[0], a[1] + b[1]))
+    )
 
     log_step("Materialize shuffle result as DataFrame")
     row_rdd = counts_rdd.map(
-        lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[1])
+        lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3], kv[1][0], kv[1][1])
     )
-    df_counts = spark.createDataFrame(
-        row_rdd,
-        schema=["zone_id", "period_date", "hour_slot", "trip_count"],
-    ).withColumn("period_date", F.to_date("period_date"))
+    schema = StructType([
+        StructField("route_id", IntegerType(), False),
+        StructField("route_no", StringType(), False),
+        StructField("period_date", StringType(), False),
+        StructField("hour_slot", IntegerType(), False),
+        StructField("ping_count", IntegerType(), False),
+        StructField("unique_buses", IntegerType(), False),
+    ])
+    df_counts = spark.createDataFrame(row_rdd, schema=schema)
 
-    log_step("Demand density + borough (DataFrame ops, same as BR1)")
-    df_den = br1.add_demand_density(df_counts)
-    df_out = br1.enrich_borough(df_den, df_zone)
+    log_step("Computing demand_density (DataFrame Window, same as BR1)")
+    df_out = br1.add_demand_density(df_counts)
 
     log_step(f"Writing Parquet: {OUTPUT_PATH}")
     write_parquet(df_out, OUTPUT_PATH, partition_by=["period_date"])
@@ -128,7 +122,7 @@ def main() -> None:
     _refresh_hive_table(spark)
 
     log_step("Preview")
-    df_out.orderBy(F.col("period_date").desc(), F.col("trip_count").desc()).show(10, truncate=False)
+    df_out.orderBy(F.col("period_date").desc(), F.col("ping_count").desc()).show(10, truncate=False)
 
     wall = time.perf_counter() - t0
     print(f"[br1_demand_heatmap_mapreduce_rdd] Done. wall_seconds={wall:.2f}")

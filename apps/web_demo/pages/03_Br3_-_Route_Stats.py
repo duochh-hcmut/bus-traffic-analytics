@@ -12,9 +12,8 @@ from apps.web_demo.ui_common import (
     render_project_header,
 )
 
-
 REQ_TITLE = "Br3 - Route Stats"
-REQ_SUBTITLE = "Route statistics by time_slot; top routes by trip count."
+REQ_SUBTITLE = "Bus route velocity & performance metrics by time_slot (bus_db.route_stats)."
 
 
 def main() -> None:
@@ -52,7 +51,8 @@ def main() -> None:
             f"""
             SELECT
               COUNT(1) AS n,
-              SUM(CAST(trip_count AS BIGINT)) AS total_trips
+              SUM(CAST(total_pings AS BIGINT)) AS total_pings,
+              ROUND(AVG(CAST(avg_speed_kmh AS DOUBLE)), 2) AS mean_speed
             FROM {fqn}
             WHERE {where}
             """
@@ -64,36 +64,32 @@ def main() -> None:
 
     k1, k2, k3 = st.columns(3)
     k1.metric("Rows", f"{int(summary['n']):,}")
-    k2.metric("Total trips", f"{int(summary['total_trips'] or 0):,}")
-    k3.metric("time_slot", time_slot)
+    k2.metric("Total pings", f"{int(summary['total_pings'] or 0):,}")
+    k3.metric("Avg speed (km/h)", f"{float(summary['mean_speed'] or 0.0):.2f}")
 
     st.subheader("Chart")
     try:
-        tz = f"{ctx.hive_db}.taxi_zone"
         top = cached_read_sql(
             f"""
             SELECT
-              CONCAT(
-                COALESCE(pu.zone_name, CAST(r.pickup_zone_id AS STRING)),
-                ' → ',
-                COALESCE(dz.zone_name, CAST(r.dropoff_zone_id AS STRING))
-              ) AS route_label,
-              r.trip_count
-            FROM {fqn} r
-            LEFT JOIN {tz} pu ON r.pickup_zone_id = pu.zone_id
-            LEFT JOIN {tz} dz ON r.dropoff_zone_id = dz.zone_id
+              route_no,
+              SUM(CAST(total_pings AS BIGINT)) AS total_pings,
+              ROUND(AVG(CAST(avg_speed_kmh AS DOUBLE)), 2) AS avg_speed_kmh
+            FROM {fqn}
             WHERE {where}
-            ORDER BY r.trip_count DESC
+            GROUP BY route_no
+            ORDER BY total_pings DESC
             LIMIT {int(top_n)}
             """
         )
         fig = px.bar(
             top,
-            x="route_label",
-            y="trip_count",
-            labels={"route_label": "route", "trip_count": "trips"},
+            x="route_no",
+            y="total_pings",
+            hover_data=["avg_speed_kmh"],
+            labels={"route_no": "route", "total_pings": "GPS pings"},
         )
-        fig.update_layout(xaxis_tickangle=-45, height=480, margin=dict(b=160))
+        fig.update_layout(xaxis_tickangle=-45, height=480, margin=dict(b=120))
         st.plotly_chart(fig, use_container_width=True)
     except Exception as e:
         st.info("Could not render chart (missing columns or SQL error).")

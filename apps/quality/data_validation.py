@@ -1,23 +1,24 @@
 """
-Week 2 - Task 5 (Member C)
-Data validation and quality check script for the cleaned Yellow Taxi dataset.
+Data validation and quality check script for the cleaned HCMC Bus GPS dataset.
 
 Checks performed:
-  1. Schema conformance (required columns present, correct types)
-  2. Null rates per column (fail if critical column > threshold)
-  3. Value range checks (numeric columns)
-  4. Duplicate rate
-  5. Referential integrity with zone_reference
+  1. Schema conformance (required columns present)
+  2. Null rates per column
+  3. Value range checks (HCMC coordinates & speed_kmh)
+  4. Duplicate rate (vehicle, ping_timestamp)
+  5. Referential integrity with vehicle_route
   6. Temporal validity (dates within expected window)
   7. Cardinality / distribution sanity
 
-Results are printed as a structured report and persisted to taxi_db.dq_summary.
+Results are printed as a structured report and persisted to bus_db.dq_summary.
 
 Run:
     docker exec spark-master /opt/spark/bin/spark-submit \
         --master spark://spark-master:7077 \
         /opt/spark/apps/quality/data_validation.py
 """
+
+from __future__ import annotations
 
 import sys
 from pathlib import Path
@@ -30,38 +31,33 @@ if str(_APPS_ROOT) not in sys.path:
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from pipeline.pipeline_utils import (
-    get_spark, log_step, PipelineMetrics
-)
+from pipeline.pipeline_utils import PipelineMetrics, get_spark, log_step
 
 # ── Config ────────────────────────────────────────────────────────────────────
-CLEANED_PATH = "hdfs://namenode:9000/taxi/cleaned"
+CLEANED_PATH = "hdfs://namenode:9000/bus/cleaned"
+VEHICLE_ROUTE_PATH = "hdfs://namenode:9000/bus/core/vehicle_route"
 
-# (column, max_allowed_null_rate)
 NULL_THRESHOLDS: List[Tuple[str, float]] = [
-    ("pickup_datetime",  0.001),
-    ("dropoff_datetime", 0.001),
-    ("pickup_zone",      0.001),
-    ("dropoff_zone",     0.001),
-    ("fare_amount",      0.001),
-    ("trip_distance",    0.001),
-    ("total_amount",     0.001),
-    ("passenger_count",  0.05),
-    ("payment_type",     0.05),
+    ("waypoint_id",    0.001),
+    ("vehicle",        0.001),
+    ("route_id",       0.001),
+    ("route_no",       0.001),
+    ("ping_timestamp", 0.001),
+    ("longitude",      0.001),
+    ("latitude",       0.001),
+    ("speed_kmh",      0.001),
+    ("driver",         0.60),
 ]
 
 RANGE_CHECKS: List[Tuple[str, float, float]] = [
-    ("trip_distance",     0.0,  300.0),
-    ("fare_amount",       0.0,  1000.0),
-    ("total_amount",      0.0,  2000.0),
-    ("passenger_count",   1,    8),
-    ("trip_duration_min", 0.0,  600.0),
-    ("tip_amount",        0.0,  600.0),
+    ("longitude", 106.30, 107.10),
+    ("latitude",   10.30,  11.20),
+    ("speed_kmh",   0.00, 120.00),
 ]
 
-# Data is from NYC TLC 2025 Yellow Taxi
-DATE_MIN = "2023-01-01"
-DATE_MAX = "2025-12-31"
+# data/archive spans 2025-03-20 .. 2025-05-10
+DATE_MIN = "2025-03-01"
+DATE_MAX = "2025-06-01"
 
 
 class ValidationResult:
@@ -72,9 +68,9 @@ class ValidationResult:
         status = "PASS" if passed else "FAIL"
         self.checks.append({"name": name, "status": status, "detail": detail})
 
-    def print_report(self):
+    def print_report(self) -> int:
         print("\n" + "=" * 60)
-        print("  DATA QUALITY REPORT")
+        print("  BUS TELEMETRY DATA QUALITY REPORT")
         print("=" * 60)
         fails = 0
         for c in self.checks:
@@ -91,144 +87,115 @@ class ValidationResult:
         print("=" * 60)
         return fails
 
-    def exit_code(self) -> int:
-        return 1 if any(c["status"] == "FAIL" for c in self.checks) else 0
 
-
-def check_schema(df: DataFrame, result: ValidationResult):
+def check_schema(df: DataFrame, result: ValidationResult) -> None:
     required = {
-        "trip_id", "vendor_id", "pickup_datetime", "dropoff_datetime",
-        "passenger_count", "trip_distance", "pickup_zone", "dropoff_zone",
-        "fare_amount", "tip_amount", "total_amount",
-        "payment_type", "year", "month",
+        "waypoint_id", "vehicle", "route_id", "route_no", "driver",
+        "ping_timestamp", "longitude", "latitude", "speed_kmh",
+        "is_valid_hcmc", "year", "month",
     }
     actual = set(df.columns)
     missing = required - actual
     result.add(
         "Schema: required columns present",
         len(missing) == 0,
-        f"Missing: {missing}" if missing else f"{len(required)} columns OK"
+        f"Missing: {missing}" if missing else f"{len(required)} columns OK",
     )
 
 
-def check_nulls(df: DataFrame, total: int, result: ValidationResult):
+def check_nulls(df: DataFrame, total: int, result: ValidationResult) -> None:
     for col_name, max_rate in NULL_THRESHOLDS:
         if col_name not in df.columns:
             result.add(f"Null check: {col_name}", False, "column missing")
             continue
         null_count = df.filter(F.col(col_name).isNull()).count()
-        rate = null_count / total if total > 0 else 0
+        rate = null_count / total if total > 0 else 0.0
         result.add(
-            f"Null rate: {col_name} ≤ {max_rate:.1%}",
+            f"Null rate: {col_name} <= {max_rate:.1%}",
             rate <= max_rate,
-            f"null count={null_count:,} ({rate:.3%})"
+            f"null count={null_count:,} ({rate:.3%})",
         )
 
 
-def check_ranges(df: DataFrame, total: int, result: ValidationResult):
+def check_ranges(df: DataFrame, total: int, result: ValidationResult) -> None:
     for col_name, lo, hi in RANGE_CHECKS:
         if col_name not in df.columns:
             result.add(f"Range check: {col_name}", False, "column missing")
             continue
-        out_of_range = df.filter(
-            ~F.col(col_name).between(lo, hi)
-        ).count()
-        rate = out_of_range / total if total > 0 else 0
+        out_of_range = df.filter(~F.col(col_name).between(lo, hi)).count()
+        rate = out_of_range / total if total > 0 else 0.0
         result.add(
             f"Range [{lo}, {hi}]: {col_name}",
             out_of_range == 0,
-            f"{out_of_range:,} out-of-range rows ({rate:.3%})"
+            f"{out_of_range:,} out-of-range rows ({rate:.3%})",
         )
 
 
-def check_duplicates(df: DataFrame, total: int, result: ValidationResult):
-    dedup_keys = ["pickup_datetime", "dropoff_datetime",
-                  "pickup_zone", "dropoff_zone", "vendor_id", "total_amount"]
-    dedup_count = df.dropDuplicates(dedup_keys).count()
+def check_duplicates(df: DataFrame, total: int, result: ValidationResult) -> None:
+    dedup_count = df.dropDuplicates(["vehicle", "ping_timestamp"]).count()
     dup_count = total - dedup_count
-    rate = dup_count / total if total > 0 else 0
+    rate = dup_count / total if total > 0 else 0.0
     result.add(
-        "Duplicate rate < 1%",
+        "Duplicate rate < 1% (vehicle, ping_timestamp)",
         rate < 0.01,
-        f"{dup_count:,} duplicates ({rate:.3%})"
+        f"{dup_count:,} duplicates ({rate:.3%})",
     )
 
 
-def check_referential_integrity(df: DataFrame, spark: SparkSession,
-                                 result: ValidationResult):
+def check_referential_integrity(df: DataFrame, spark: SparkSession, result: ValidationResult) -> None:
     try:
-        zones = spark.read.parquet("hdfs://namenode:9000/taxi/core/taxi_zone/")
-        valid_ids = zones.select("zone_id").distinct()
-        invalid_pickup = df.join(
-            valid_ids, df.pickup_zone == valid_ids.zone_id, how="left_anti"
-        ).count()
-        invalid_dropoff = df.join(
-            valid_ids, df.dropoff_zone == valid_ids.zone_id, how="left_anti"
-        ).count()
+        routes = spark.read.parquet(VEHICLE_ROUTE_PATH)
+        valid_vehicles = routes.select("vehicle").distinct()
+        unmapped = df.join(valid_vehicles, on="vehicle", how="left_anti").count()
         result.add(
-            "Ref integrity: pickup_zone in zone_reference",
-            invalid_pickup == 0,
-            f"{invalid_pickup:,} unknown pickup zones"
+            "Ref integrity: vehicle in vehicle_route",
+            unmapped == 0,
+            f"{unmapped:,} unmapped vehicles",
         )
-        result.add(
-            "Ref integrity: dropoff_zone in zone_reference",
-            invalid_dropoff == 0,
-            f"{invalid_dropoff:,} unknown dropoff zones"
-        )
-    except Exception as e:
-        result.add("Ref integrity: zone_reference", False, f"Could not load zones: {e}")
+    except Exception as exc:
+        result.add("Ref integrity: vehicle_route", False, f"Could not load vehicle_route: {exc}")
 
 
-def check_dates(df: DataFrame, result: ValidationResult):
-    # Cleaned Parquet stores pickup as BIGINT microseconds (Hive); compare by calendar date.
-    pickup_date = F.to_date(F.timestamp_micros(F.col("pickup_datetime")))
+def check_dates(df: DataFrame, result: ValidationResult) -> None:
+    ping_date = F.to_date(F.timestamp_micros(F.col("ping_timestamp")))
     out_of_window = df.filter(
-        (pickup_date < F.lit(DATE_MIN)) | (pickup_date > F.lit(DATE_MAX))
+        (ping_date < F.lit(DATE_MIN)) | (ping_date > F.lit(DATE_MAX))
     ).count()
     result.add(
-        f"Pickup date in [{DATE_MIN}, {DATE_MAX}]",
+        f"Ping date in [{DATE_MIN}, {DATE_MAX}]",
         out_of_window == 0,
-        f"{out_of_window:,} rows outside window"
-    )
-    bad_order = df.filter(
-        F.col("dropoff_datetime") <= F.col("pickup_datetime")
-    ).count()
-    result.add(
-        "dropoff_datetime > pickup_datetime",
-        bad_order == 0,
-        f"{bad_order:,} rows with reversed timestamps"
+        f"{out_of_window:,} rows outside window",
     )
 
 
-def check_distribution(df: DataFrame, metrics: PipelineMetrics, result: ValidationResult):
+def check_distribution(df: DataFrame, metrics: PipelineMetrics, result: ValidationResult) -> None:
     stats = df.select(
         F.count("*").alias("total"),
-        F.mean("fare_amount").alias("avg_fare"),
-        F.mean("trip_distance").alias("avg_dist"),
-        F.mean("passenger_count").alias("avg_pax"),
-        F.countDistinct("pickup_zone").alias("distinct_pickup_zones"),
+        F.mean("speed_kmh").alias("avg_speed"),
+        F.countDistinct("vehicle").alias("distinct_vehicles"),
+        F.countDistinct("route_no").alias("distinct_routes"),
     ).first()
 
-    metrics.record("total_records",         stats["total"])
-    metrics.record("avg_fare_amount",        stats["avg_fare"])
-    metrics.record("avg_trip_distance_mi",   stats["avg_dist"])
-    metrics.record("avg_passenger_count",    stats["avg_pax"])
-    metrics.record("distinct_pickup_zones",  stats["distinct_pickup_zones"])
+    avg_spd = float(stats["avg_speed"] or 0.0)
+    n_veh = int(stats["distinct_vehicles"] or 0)
+    n_routes = int(stats["distinct_routes"] or 0)
 
-    result.add("avg_fare > $5", stats["avg_fare"] > 5.0,
-               f"avg_fare={stats['avg_fare']:.2f}")
-    result.add("avg_trip_distance > 0.5 mi", stats["avg_dist"] > 0.5,
-               f"avg_dist={stats['avg_dist']:.3f}")
-    result.add("distinct_pickup_zones >= 50", stats["distinct_pickup_zones"] >= 50,
-               f"zones={stats['distinct_pickup_zones']}")
+    metrics.record("total_records", stats["total"])
+    metrics.record("avg_speed_kmh", avg_spd)
+    metrics.record("distinct_vehicles", n_veh)
+    metrics.record("distinct_routes", n_routes)
+
+    result.add("total_records > 0", int(stats["total"]) > 0, f"rows={stats['total']:,}")
+    result.add("avg_speed_kmh in [0, 80]", 0.0 <= avg_spd <= 80.0, f"avg_speed={avg_spd:.2f} km/h")
+    result.add("distinct_routes >= 1", n_routes >= 1, f"routes={n_routes}, vehicles={n_veh}")
 
 
-def main():
-    spark = get_spark("W2_C_DataValidation")
+def main() -> None:
+    spark = get_spark("W2_C_BusDataValidation")
     result = ValidationResult()
-    metrics = PipelineMetrics(table_name="trips_cleaned")
+    metrics = PipelineMetrics(table_name="bus_waypoint_cleaned")
 
-    log_step("Loading cleaned dataset...")
+    log_step("Loading cleaned bus dataset...")
     df = spark.read.parquet(CLEANED_PATH)
     df.cache()
     total = df.count()
@@ -246,7 +213,7 @@ def main():
 
     fails = result.print_report()
     metrics.print_summary()
-    metrics.persist(spark)
+    metrics.persist(spark, db="bus_db")
 
     df.unpersist()
     spark.stop()

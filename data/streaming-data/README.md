@@ -1,12 +1,8 @@
 # Streaming replay data (Kafka simulator)
 
-The `simulator` service reads **one** Yellow Taxi Parquet file from this folder (see `docker-compose.yml`: `RAW_PARQUET_PATH=/data/streaming-data/yellow_tripdata_2025-12.parquet`).
+By default, the `simulator` service in `docker-compose.yml` reads HCMC Bus GPS telemetry directly from `./data/archive`:
 
-## Expected file
+- `RAW_DATA_PATH=/data/archive/sample.json`
+- `MAPPING_CSV_PATH=/data/archive/vehicle_route_mapping.csv`
 
-- **Filename:** `yellow_tripdata_2025-12.parquet`  
-- **Source:** [NYC TLC Trip Record Data](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) (Yellow taxi, Parquet).
-
-If TLC has not published `2025-12` yet, download any available month and **rename** the Parquet to `yellow_tripdata_2025-12.parquet` here so the default compose path works, or override `RAW_PARQUET_PATH` in your environment.
-
-Parquet files in this directory are **git-ignored** (large binaries).
+No extra file copy into `data/streaming-data/` is required for the default setup. You may still place custom JSON or Parquet files here and override `RAW_DATA_PATH` if needed.

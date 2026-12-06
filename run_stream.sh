@@ -17,15 +17,14 @@
 #                      has lost its HiveServer2 connection.
 #   status             Print what streaming queries are currently active.
 #   clear-br456        Stop streams + delete BR4/5/6 HDFS checkpoints, Parquet sinks,
-#                      and Kafka topics taxi.br4.* / br5 / br6 (so earliest does not
-#                      replay millions of old messages). Then: all → sim on.
+#                      and Kafka topics bus.br4.* / br5 / br6 (so earliest does not
+#                      replay millions of old messages). Then: all -> sim on.
 #
 # Typical demo flow:
 #   bash run_batch.sh                  # one-time setup
 #   bash run_stream.sh all             # start BR4+BR5+BR6 FIRST (writes Hive tables)
-#   bash run_stream.sh sim on          # then replay Kafka (topics recreated if empty;
-#                                        after clear-br456, topics are empty until sim)
-#   # → http://localhost:8501 — BR4/BR5/BR6 pages read Parquet behind taxi_db.* streaming tables
+#   bash run_stream.sh sim on          # then replay Kafka from data/archive/sample.json
+#   # -> http://localhost:8501 — BR4/BR5/BR6 pages read Parquet behind bus_db.* streaming tables
 #   # Ctrl+C stops streaming. If pages stay empty: run `bash run_stream.sh clear-br456`
 #   # then `all` again (checkpoint + sink reset).
 #   bash run_stream.sh sim off         # optional: stop simulator container
@@ -37,6 +36,13 @@
 # =============================================================================
 
 set -euo pipefail
+
+# Prevent Git Bash (MSYS2 on Windows) from converting container/HDFS POSIX paths
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL="*"
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$REPO_ROOT"
 
 SPARK_SUBMIT="docker exec spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077"
 
@@ -96,7 +102,9 @@ sim_control() {
 
 stop_streams() {
     echo "→ Killing host-side spark-submit drivers..."
-    pkill -f "spark-submit.*apps/streaming" 2>/dev/null || true
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -f "spark-submit.*apps/streaming" 2>/dev/null || true
+    fi
     echo "→ Killing streaming processes inside spark-master container..."
     docker exec spark-master bash -c "pkill -f 'apps/streaming' || true" 2>/dev/null || true
     echo "  ✓ Done."
@@ -113,9 +121,17 @@ reset_stack() {
 
 show_status() {
     echo "── Spark applications currently running on the cluster ─────────"
-    docker exec spark-master bash -c \
-        "curl -s http://localhost:8080/json/ | python3 -c 'import sys,json;d=json.load(sys.stdin);print(\"\n\".join(f\"  {a[\\\"name\\\"]}  (cores {a[\\\"cores\\\"]}, mem {a[\\\"memoryperslave\\\"]}MB, state {a[\\\"state\\\"]})\" for a in d.get(\"activeapps\", [])) or \"  (none)\")'" \
-        2>/dev/null || echo "  (spark-master not reachable)"
+    docker exec spark-master python3 -c '
+import json, urllib.request
+with urllib.request.urlopen("http://localhost:8080/json/", timeout=5) as r:
+    d = json.loads(r.read().decode("utf-8"))
+apps = d.get("activeapps", [])
+if not apps:
+    print("  (none)")
+else:
+    for a in apps:
+        print(f"  {a[\"name\"]}  (cores {a[\"cores\"]}, mem {a[\"memoryperslave\"]}MB, state {a[\"state\"]})")
+' 2>/dev/null || echo "  (spark-master not reachable)"
     echo ""
     echo "── Streaming-related containers ────────────────────────────────"
     docker ps --format '  {{.Names}}  {{.Status}}' | grep -E "simulator|spark-|kafka|web-demo|hive" || true
@@ -129,18 +145,18 @@ clear_br456_data() {
     echo ""
     echo "→ Xóa checkpoint + thư mục Parquet sink BR4/BR5/BR6 trên HDFS (namenode)..."
     docker exec namenode hdfs dfs -rm -r -f \
-        /taxi/checkpoints/br4 \
-        /taxi/checkpoints/br5 \
-        /taxi/checkpoints/br6 \
-        /taxi/stream/trip_event \
-        /taxi/stream/surge_zone \
-        /taxi/stream/fleet_status \
+        /bus/checkpoints/br4 \
+        /bus/checkpoints/br5 \
+        /bus/checkpoints/br6 \
+        /bus/stream/bus_event \
+        /bus/stream/route_headway \
+        /bus/stream/fleet_status \
         2>/dev/null || true
     echo "  ✓ Đã xóa (lệnh idempotent: không lỗi nếu thư mục chưa tồn tại)."
     echo ""
     echo "→ Xóa Kafka topics BR4/BR5/BR6 (tránh earliest đọc lại hàng triệu bản ghi cũ)..."
     if docker exec kafka rpk topic list &>/dev/null; then
-        for _t in taxi.br4.trips_completed taxi.br5.requests taxi.br6.fleet_status; do
+        for _t in bus.br4.waypoints bus.br5.headway bus.br6.fleet_status; do
             docker exec kafka rpk topic delete "$_t" &>/dev/null || true
         done
         echo "  ✓ Đã xóa topic."
@@ -149,7 +165,7 @@ clear_br456_data() {
         # `run_stream.sh all` can start before `sim on`.
         echo "→ Tạo lại topic Kafka rỗng (6 partitions, RF=1)..."
         docker exec kafka rpk topic create \
-            taxi.br4.trips_completed taxi.br5.requests taxi.br6.fleet_status \
+            bus.br4.waypoints bus.br5.headway bus.br6.fleet_status \
             -p 6 -r 1 &>/dev/null || true
         echo "  ✓ Topics sẵn sàng cho streaming; simulator vẫn có thể ghi thêm sau."
     else

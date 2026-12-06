@@ -26,7 +26,7 @@ PY
 USER 185
 
 # Streamlit defaults; can be overridden in docker-compose env
-ENV HIVE_DATABASE=taxi_db
+ENV HIVE_DATABASE=bus_db
 ENV SPARK_MASTER=local[*]
 ENV HIVE_METASTORE_URIS=thrift://hive-metastore:9083
 ENV SPARK_SQL_WAREHOUSE_DIR=hdfs://namenode:9000/user/hive/warehouse
