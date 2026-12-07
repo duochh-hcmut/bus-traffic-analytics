@@ -28,6 +28,7 @@ from streaming import br6_fleet_utilization as br6  # noqa: E402
 
 KAFKA_BOOTSTRAP = "kafka:9092"
 _KAFKA_STARTING = os.environ.get("KAFKA_STARTING_OFFSETS", "earliest")
+_KAFKA_MAX_OFFSETS = os.environ.get("KAFKA_MAX_OFFSETS_PER_TRIGGER", "5000")
 
 
 def _kafka_json_stream(spark: SparkSession, topic: str, schema):
@@ -37,6 +38,7 @@ def _kafka_json_stream(spark: SparkSession, topic: str, schema):
         .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
         .option("subscribe", topic)
         .option("startingOffsets", _KAFKA_STARTING)
+        .option("maxOffsetsPerTrigger", _KAFKA_MAX_OFFSETS)
         .load()
     )
     return (

@@ -55,6 +55,7 @@ CHECKPOINT_PATH = "hdfs://namenode:9000/bus/checkpoints/br4"
 KAFKA_BOOTSTRAP = "kafka:9092"
 KAFKA_TOPIC = "bus.br4.waypoints"
 KAFKA_STARTING_OFFSETS = os.environ.get("KAFKA_STARTING_OFFSETS", "earliest")
+KAFKA_MAX_OFFSETS_PER_TRIGGER = os.environ.get("KAFKA_MAX_OFFSETS_PER_TRIGGER", "5000")
 
 WATERMARK_DELAY = "10 minutes"
 WM_LAG_US = 10 * 60 * 1_000_000
@@ -278,6 +279,7 @@ def main() -> None:
         .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
         .option("subscribe", KAFKA_TOPIC)
         .option("startingOffsets", KAFKA_STARTING_OFFSETS)
+        .option("maxOffsetsPerTrigger", KAFKA_MAX_OFFSETS_PER_TRIGGER)
         .load()
     )
     raw_stream = (

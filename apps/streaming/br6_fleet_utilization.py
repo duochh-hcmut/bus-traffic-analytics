@@ -39,9 +39,10 @@ CHECKPOINT_PATH = "hdfs://namenode:9000/bus/checkpoints/br6"
 KAFKA_BOOTSTRAP = "kafka:9092"
 KAFKA_TOPIC = "bus.br6.fleet_status"
 KAFKA_STARTING_OFFSETS = os.environ.get("KAFKA_STARTING_OFFSETS", "earliest")
+KAFKA_MAX_OFFSETS_PER_TRIGGER = os.environ.get("KAFKA_MAX_OFFSETS_PER_TRIGGER", "5000")
 
 WINDOW_DURATION = "1 minute"
-WATERMARK_DELAY = "10 minutes"
+WATERMARK_DELAY = "1 minute"
 
 EVENT_SCHEMA = StructType(
     [
@@ -160,6 +161,7 @@ def main() -> None:
         .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
         .option("subscribe", KAFKA_TOPIC)
         .option("startingOffsets", KAFKA_STARTING_OFFSETS)
+        .option("maxOffsetsPerTrigger", KAFKA_MAX_OFFSETS_PER_TRIGGER)
         .load()
     )
     raw_stream = (

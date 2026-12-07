@@ -61,7 +61,16 @@ SPARK_ONE="$SPARK_SUBMIT \
     --conf spark.executor.memory=1536m \
     --conf spark.driver.memory=1g"
 
+ensure_kafka_topics() {
+    if docker exec kafka rpk topic list >/dev/null 2>&1; then
+        docker exec kafka rpk topic create \
+            bus.br4.waypoints bus.br5.headway bus.br6.fleet_status \
+            -p 6 -r 1 >/dev/null 2>&1 || true
+    fi
+}
+
 stream_all() {
+    ensure_kafka_topics
     echo "→ Starting unified streaming driver (BR4 + BR5 + BR6)..."
     echo "  1 driver JVM, 1 executor shared, FAIR scheduler."
     echo "  Ctrl+C to stop all 3 queries."
@@ -77,6 +86,7 @@ stream_one() {
         br6) script="/opt/spark/apps/streaming/br6_fleet_utilization.py" ;;
         *) echo "Unknown stream: $which (use br4|br5|br6)"; exit 1 ;;
     esac
+    ensure_kafka_topics
     echo "→ Starting streaming $which in isolated driver."
     echo "  Ctrl+C to stop."
     exec $SPARK_ONE "$script"

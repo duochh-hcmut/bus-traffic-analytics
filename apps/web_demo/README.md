@@ -12,8 +12,11 @@ Web app demo chạy **trên host local** và kết nối tới **Hive Metastore/
 Tạo venv và cài requirements:
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv
+# macOS / Linux:
 source .venv/bin/activate
+# Windows Git Bash:
+# source .venv/Scripts/activate
 pip install -r apps/web_demo/requirements-web.txt
 ```
 
@@ -33,7 +36,10 @@ export SPARK_SQL_WAREHOUSE_DIR="hdfs://localhost:9000/user/hive/warehouse"
 ## Chạy Streamlit
 
 ```bash
+# macOS / Linux:
 source .venv/bin/activate
+# Windows Git Bash:
+# source .venv/Scripts/activate
 streamlit run apps/web_demo/streamlit_app.py --server.port 8501
 ```
 
