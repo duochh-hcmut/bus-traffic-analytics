@@ -22,7 +22,7 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 export MSYS2_ARG_CONV_EXCL="*"
 
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bus-perf.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -73,7 +73,7 @@ count_table() {
 parse_compose_sim() {
   # Defaults if grep misses
   local f="${ROOT}/docker-compose.yml"
-  local mode max_rate win max_trips
+  local mode max_rate win max_events
   mode=$(grep -E '^[[:space:]]+- MODE=' "$f" | head -n 1 | sed 's/.*MODE=//' | tr -d ' "\r' || echo "rate")
   max_rate=$(grep -E '^[[:space:]]+- MAX_RATE=' "$f" | head -n 1 | sed 's/.*MAX_RATE=//' | tr -d ' "\r' || echo "1500")
   win=$(grep -E '^[[:space:]]+- WINDOW_MINUTES=' "$f" | head -n 1 | sed 's/.*WINDOW_MINUTES=//' | tr -d ' "\r' || echo "15")
